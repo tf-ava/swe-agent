@@ -9,18 +9,21 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 from swe_agent.config import AppPaths, SessionConfig, apply_config_overrides
-from swe_agent.session import Session, SessionStatus, StoredMessage
+from swe_agent.session import Session, SessionStatus, StoredItem
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# 按字符计，只影响历史预览，原文完整保留。
+TOOL_PREVIEW_CHARS = 2048
 _TABLE_COLUMNS = {
     "sessions": {
         "id", "workspace_root", "config_json", "status", "created_at", "updated_at",
         "summary", "summary_start_id", "summary_end_id", "token_usage", "pending_toolcalls",
     },
-    "messages": {"id", "session_id", "role", "content_json", "extra_json", "created_at"},
+    "messages": {"id", "session_id", "response_id", "item_json", "full_output", "created_at"},
 }
 _SCHEMA = (
     """
@@ -50,9 +53,9 @@ _SCHEMA = (
     CREATE TABLE messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-        role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
-        content_json TEXT NOT NULL,
-        extra_json TEXT NOT NULL,
+        response_id TEXT,
+        item_json TEXT NOT NULL,
+        full_output TEXT,
         created_at TEXT NOT NULL
     )
     """,
@@ -250,57 +253,126 @@ class SessionStore:
             )
             return self._decode_session(self._get_row(conn, session_id))
 
-    def append_message(self, session_id: str, message: dict[str, Any]) -> int:
-        """追加原始消息并返回数据库 ID；附加字段完整保存在 extra_json 中。"""
-        if not isinstance(message, dict) or message.get("role") not in {"user", "assistant", "tool"}:
-            raise ValueError("History role must be user, assistant or tool")
-        if "content" not in message:
-            raise ValueError("Message must contain content")
-        if message["role"] == "tool" and not message.get("tool_call_id"):
-            raise ValueError("Tool message must contain tool_call_id")
-        content = _dump(message["content"])
-        extra = _dump({key: value for key, value in message.items() if key not in {"role", "content"}})
+    def append_item(self, session_id: str, item: dict[str, Any]) -> int:
+        """追加用户输入或工具结果，返回本地记录 ID。"""
+        if not isinstance(item, dict):
+            raise ValueError("Expected a history item")
+        kind = item.get("type", "message")
+        if kind == "message":
+            if item.get("role") != "user" or not isinstance(item.get("content"), (str, list)):
+                raise ValueError("Expected a user message with content")
+        elif kind == "function_call_output":
+            if not isinstance(item.get("call_id"), str) or not item["call_id"].strip():
+                raise ValueError("Tool output must contain a call_id")
+            if not isinstance(item.get("output"), str):
+                raise ValueError("Expected text output from a function tool")
+        else:
+            raise ValueError("Expected a user message or function_call_output")
+        return self._write_items(session_id, [item], response_id=None)[0]
+
+    def append_response(self, session_id: str, items: list[dict[str, Any]]) -> list[int]:
+        """一次写入同一回复的全部输出，返回与原顺序对应的记录 ID。"""
+        if not isinstance(items, list) or not items:
+            raise ValueError("Expected a nonempty list of response items")
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("Expected a model output item")
+            kind = item.get("type")
+            if kind == "message":
+                if item.get("role") != "assistant" or not isinstance(item.get("content"), list):
+                    raise ValueError("Expected an assistant output message")
+            elif kind == "function_call":
+                if not all(isinstance(item.get(key), str) and item[key] for key in ("call_id", "name")):
+                    raise ValueError("Function call must contain a call_id and name")
+                if not isinstance(item.get("arguments"), str):
+                    raise ValueError("Function call arguments must be a string")
+            elif kind != "reasoning":
+                raise ValueError(f"Unsupported model output: {kind}")
+        return self._write_items(session_id, items, response_id=uuid4().hex)
+
+    def _write_items(
+        self, session_id: str, items: list[dict[str, Any]], response_id: str | None,
+    ) -> list[int]:
         with self._connect(write=True) as conn:
             self._get_row(conn, session_id)
             now = _now()
-            cursor = conn.execute(
-                """INSERT INTO messages (session_id, role, content_json, extra_json, created_at)
-                VALUES (?, ?, ?, ?, ?)""",
-                (session_id, message["role"], content, extra, now),
-            )
+            ids = []
+            for item in items:
+                full_output = None
+                if item.get("type") == "function_call_output" and len(item["output"]) > TOOL_PREVIEW_CHARS:
+                    full_output = item["output"]
+                    item = {**item, "output": full_output[:TOOL_PREVIEW_CHARS]}
+                cursor = conn.execute(
+                    """INSERT INTO messages (session_id, response_id, item_json, full_output, created_at)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    (session_id, response_id, _dump(item), full_output, now),
+                )
+                ids.append(int(cursor.lastrowid))
             conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
-            return int(cursor.lastrowid)
+            return ids
 
-    def load_messages(
+    def load_items(
         self, session_id: str, *, after_id: int = 0, through_id: int | None = None,
-        limit: int = 100,
-    ) -> list[StoredMessage]:
-        """按 ID 升序读取消息；下界不包含，上界包含，不构建模型上下文。"""
+        limit: int = 100, preview: bool = False,
+    ) -> list[StoredItem]:
+        """按 ID 顺序读取；预览模式下，大工具结果只取保存在 item 中的开头。"""
         self._check_integer(after_id, minimum=0)
         self._check_integer(limit, minimum=1)
         if through_id is not None:
             self._check_integer(through_id, minimum=0)
+        body = "NULL" if preview else "full_output"
         with self._connect() as conn:
             self._get_row(conn, session_id)
             rows = conn.execute(
-                """SELECT * FROM messages WHERE session_id = ? AND id > ?
+                f"""SELECT id, response_id, item_json, created_at, full_output IS NOT NULL AS has_body,
+                {body} AS body FROM messages WHERE session_id = ? AND id > ?
                 AND (? IS NULL OR id <= ?) ORDER BY id LIMIT ?""",
                 (session_id, after_id, through_id, through_id, limit),
             ).fetchall()
             result = []
             for row in rows:
                 try:
-                    extra = json.loads(row["extra_json"])
-                    if not isinstance(extra, dict) or {"role", "content"}.intersection(extra):
-                        raise ValueError("invalid message extra fields")
-                    message = {"role": row["role"], "content": json.loads(row["content_json"]), **extra}
-                    result.append(StoredMessage(
-                        message_id=row["id"], session_id=row["session_id"], message=message,
-                        created_at=datetime.fromisoformat(row["created_at"]),
+                    item = json.loads(row["item_json"])
+                    if not isinstance(item, dict):
+                        raise ValueError("Expected an item object")
+                    if row["body"] is not None:
+                        item["output"] = row["body"]
+                    result.append(StoredItem(
+                        item_id=row["id"], session_id=session_id, response_id=row["response_id"],
+                        item=item, created_at=datetime.fromisoformat(row["created_at"]),
+                        output_is_preview=preview and bool(row["has_body"]),
                     ))
                 except (ValueError, TypeError) as exc:
-                    raise SessionStoreError(f"Invalid stored message: {row['id']}") from exc
+                    raise SessionStoreError(f"Invalid stored item: {row['id']}") from exc
             return result
+
+    def read_tool_output(
+        self, session_id: str, item_id: int, *, offset: int = 0, limit: int = TOOL_PREVIEW_CHARS,
+    ) -> str:
+        """按字符读取工具原文；offset 从零开始，超出末尾返回空串。"""
+        self._check_integer(item_id, minimum=1)
+        self._check_integer(offset, minimum=0)
+        self._check_integer(limit, minimum=1)
+        with self._connect() as conn:
+            self._get_row(conn, session_id)
+            # 普通长文本在数据库内切片。SQLite 的文本 substr 遇到空字符会
+            # 提前结束，含空字符的原文交给 Python 按同样的字符偏移切片。
+            row = conn.execute(
+                """SELECT item_json, substr(full_output, ?, ?) AS part,
+                       CASE WHEN instr(full_output, char(0)) > 0 THEN full_output END AS nul_text
+                   FROM messages WHERE session_id = ? AND id = ?""",
+                (offset + 1, limit, session_id, item_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Tool output not found in this session")
+            if row["nul_text"] is not None:
+                return row["nul_text"][offset:offset + limit]
+            if row["part"] is not None:
+                return row["part"]
+            item = json.loads(row["item_json"])
+            if item.get("type") != "function_call_output":
+                raise ValueError("Record is not a tool output")
+            return item["output"][offset:offset + limit]
 
     def update_state(
         self, session_id: str, *, status: SessionStatus | None = None,

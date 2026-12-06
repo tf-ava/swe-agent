@@ -6,7 +6,7 @@ import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Mapping
+from typing import Annotated, Literal, Mapping
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -17,6 +17,8 @@ from pydantic import (
     ValidationError,
     field_validator,
 )
+
+from swe_agent.tools_new.catalog import BUILTIN_TOOLS
 
 
 class ConfigError(ValueError):
@@ -59,24 +61,47 @@ def resolve_app_paths() -> AppPaths:
 
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 PositiveInteger = Annotated[int, Field(gt=0)]
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 class SessionConfig(BaseModel):
-    """完整的 session 配置；所有字段必填，不使用默认值兜底。
-
-    session 持久化配置和单次运行的独立配置快照共用这一结构，
-    创建后均不允许直接修改字段。
-    """
+    """会话和本轮快照共用的配置。提示词文件和推理强度可以省略。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     model: NonEmptyString
+    reasoning_effort: ReasoningEffort | None = None
     base_url: NonEmptyString
     api_key_env: Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
     compress_model: NonEmptyString
     context_token_limit: PositiveInteger
     keep_recent_messages: PositiveInteger
     max_steps: PositiveInteger
+    system_prompt_file: NonEmptyString | None = None
+    load_project_instructions: bool
+    enabled_builtin_tools: tuple[NonEmptyString, ...]
+
+    @field_validator("enabled_builtin_tools", mode="before")
+    @classmethod
+    def freeze_tool_names(cls, value: object) -> object:
+        # TOML 和 JSON 中的数组读作 list，配置快照里用不可变的 tuple。
+        return tuple(value) if isinstance(value, list) else value
+
+    @field_validator("enabled_builtin_tools")
+    @classmethod
+    def validate_tool_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        for name in names:
+            if name not in BUILTIN_TOOLS:
+                raise ValueError(f"未知内置工具：{name}")
+        if len(set(names)) != len(names):
+            raise ValueError("内置工具名重复")
+        return names
+
+    def system_prompt_path(self, paths: AppPaths) -> Path | None:
+        """相对路径从 config.toml 所在目录算起。读取文件由上下文模块负责。"""
+        if self.system_prompt_file is None:
+            return None
+        return paths.data_dir / Path(self.system_prompt_file).expanduser()
 
     @field_validator("base_url")
     @classmethod
@@ -107,7 +132,7 @@ def load_app_config(paths: AppPaths) -> AppConfig:
     """读取并校验 config.toml，不创建或修复文件和目录。
 
     MODEL、MAX_STEPS 等普通环境变量不参与配置合并。
-    密钥读取将在模型执行接入本模块时单独实现。
+    模型模块在发起请求时读取密钥。
     """
     try:
         content = paths.config_file.read_text(encoding="utf-8-sig")
@@ -138,9 +163,13 @@ def load_app_config(paths: AppPaths) -> AppConfig:
 def apply_config_overrides(
     config: SessionConfig, overrides: Mapping[str, object]
 ) -> SessionConfig:
-    """合并覆盖参数并重新校验，返回独立快照，不修改原配置。
-
-    调用方只能传入用户显式指定的选项。None 不代表省略参数，
-    对这些必填配置字段传入 None 会校验失败。
-    """
+    """合并显式指定的设置，再校验整份配置。可选字段传 None 表示清除。"""
     return SessionConfig.model_validate(config.model_dump() | dict(overrides))
+
+
+def build_turn_config(
+    config: SessionConfig, *, model: str | None = None, reasoning_effort: ReasoningEffort | None = None,
+) -> SessionConfig:
+    """在会话配置上应用本轮指定的模型和推理强度。"""
+    options = {"model": model, "reasoning_effort": reasoning_effort}
+    return apply_config_overrides(config, {key: value for key, value in options.items() if value is not None})

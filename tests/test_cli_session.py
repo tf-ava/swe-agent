@@ -46,7 +46,7 @@ class SessionCommandTests(unittest.TestCase):
         session = self.create()
         self.assertEqual(session.config, defaults)
         self.assertEqual(session.workspace_root, self.workspace)
-        self.assertEqual(self.store.load_messages("demo"), [])
+        self.assertEqual(self.store.load_items("demo"), [])
         content = self.paths.config_file.read_text(encoding="utf-8").replace(
             "max_steps = 15", "max_steps = 30"
         )
@@ -74,13 +74,15 @@ class SessionCommandTests(unittest.TestCase):
 
     def test_config_updates_all_supported_fields_without_touching_other_data(self):
         original = self.create()
-        self.store.append_message("demo", {"role": "user", "content": "保留消息"})
-        history = self.store.load_messages("demo")
+        self.store.append_item("demo", {"role": "user", "content": "保留消息"})
+        history = self.store.load_items("demo")
         global_config = self.paths.config_file.read_bytes()
         result = self.invoke(
             "config", "demo", "--model", "provider/other", "--base-url", "https://new.example/v1",
             "--api-key-env", "CUSTOM_API_KEY", "--compress-model", "provider/summary",
             "--context-token-limit", "10000", "--keep-recent-messages", "6", "--max-steps", "3",
+            "--reasoning-effort", "high", "--system-prompt-file", "prompts/system.md",
+            "--no-project-instructions", "--builtin-tools", "read_file,list_dir",
         )
         self.assertEqual(result.exit_code, 0, result.output)
         updated = self.store.get_session("demo")
@@ -88,11 +90,22 @@ class SessionCommandTests(unittest.TestCase):
             "model": "provider/other", "base_url": "https://new.example/v1",
             "api_key_env": "CUSTOM_API_KEY", "compress_model": "provider/summary",
             "context_token_limit": 10000, "keep_recent_messages": 6, "max_steps": 3,
+            "reasoning_effort": "high", "system_prompt_file": "prompts/system.md",
+            "load_project_instructions": False, "enabled_builtin_tools": ("read_file", "list_dir"),
         })
         self.assertEqual(updated.workspace_root, original.workspace_root)
         self.assertEqual(updated.created_at, original.created_at)
-        self.assertEqual(self.store.load_messages("demo"), history)
+        self.assertEqual(self.store.load_items("demo"), history)
         self.assertEqual(self.paths.config_file.read_bytes(), global_config)
+
+        result = self.invoke("config", "demo", "--builtin-prompt", "--reasoning-effort", "default",
+                             "--project-instructions", "--builtin-tools", "none")
+        self.assertEqual(result.exit_code, 0, result.output)
+        restored = self.store.get_session("demo").config
+        self.assertIsNone(restored.reasoning_effort)
+        self.assertIsNone(restored.system_prompt_file)
+        self.assertTrue(restored.load_project_instructions)
+        self.assertEqual(restored.enabled_builtin_tools, ())
 
     def test_partial_config_patch_keeps_unspecified_fields(self):
         original = self.create()
@@ -109,11 +122,17 @@ class SessionCommandTests(unittest.TestCase):
             ("--model", "provider/unsaved", "--base-url", "invalid"),
             ("--api-key-env", "invalid variable"),
             ("--unknown-option", "value"),
+            ("--builtin-prompt", "--system-prompt-file", "a.md"),
+            ("--reasoning-effort", "invalid"),
         ):
             with self.subTest(arguments=arguments):
                 result = self.invoke("config", "demo", *arguments)
                 self.assertNotEqual(result.exit_code, 0)
                 self.assertEqual(self.store.get_session("demo"), original)
+        result = self.invoke("config", "demo", "--model", "unsaved", "--builtin-tools", "read_flie")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("read_flie", result.output)
+        self.assertEqual(self.store.get_session("demo"), original)
 
     def test_config_without_options_does_not_write(self):
         original = self.create()
@@ -124,15 +143,15 @@ class SessionCommandTests(unittest.TestCase):
 
     def test_show_displays_saved_attributes_without_history_or_secrets(self):
         original = self.create()
-        self.store.append_message("demo", {"role": "user", "content": "history-not-for-show"})
+        self.store.append_item("demo", {"role": "user", "content": "history-not-for-show"})
         self.paths.env_file.write_text("SWE_AGENT_API_KEY=not-for-display\n", encoding="utf-8")
-        with patch.object(SessionStore, "load_messages", side_effect=AssertionError("不应读取历史")):
+        with patch.object(SessionStore, "load_items", side_effect=AssertionError("不应读取历史")):
             result = self.invoke("show", "demo")
         self.assertEqual(result.exit_code, 0, result.output)
         data = json.loads(result.output)
         self.assertEqual(data["session_id"], "demo")
         self.assertEqual(data["workspace_root"], str(self.workspace))
-        self.assertEqual(data["config"], original.config.model_dump())
+        self.assertEqual(data["config"], original.config.model_dump(mode="json"))
         self.assertEqual(data["status"], "idle")
         self.assertEqual(data["token_usage"], 0)
         self.assertNotIn("history-not-for-show", result.output)
@@ -186,7 +205,7 @@ class SessionCommandTests(unittest.TestCase):
                 self.create(session_id)
         with patch("swe_agent.session_store._now", return_value="2026-01-04T00:00:00+00:00"):
             self.store.update_config("a", {"max_steps": 2})
-        with patch.object(SessionStore, "load_messages", side_effect=AssertionError("不应读取历史")):
+        with patch.object(SessionStore, "load_items", side_effect=AssertionError("不应读取历史")):
             first = self.invoke("list", "--limit", "2")
             second = self.invoke("list", "--limit", "2", "--offset", "2")
         self.assertEqual(first.exit_code, 0, first.output)

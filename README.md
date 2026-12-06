@@ -26,7 +26,7 @@ swe-agent init
 
 初始化后，编辑 `config.toml` 中的模型名称和服务地址，在数据目录的 `.env` 中填写配置所引用的密钥。初始化不要求已有密钥，不请求模型，也不创建 session。
 
-重复运行会保留已有配置、密钥文件和会话数据，只补建缺失资源。配置无效或数据库结构不兼容时会报错；中途失败不会整体回滚已经创建的文件，修正问题后可重新运行。初始化不会加载当前项目的 `.env`，集中目录中的密钥读取将在模型执行接入时实现。
+重复运行会保留已有配置、密钥文件和会话数据，只补建缺失资源。配置无效或数据库结构不兼容时会报错；中途失败不会整体回滚已经创建的文件，修正问题后可重新运行。模型请求按 `api_key_env` 指定的变量名查找密钥，先查进程环境，再查应用数据目录中的 `.env`。
 
 ### Session 管理
 
@@ -37,6 +37,9 @@ swe-agent session create demo --path "D:\projects\example"
 # 仅修改明确指定的配置项，其余字段保留。
 swe-agent session config demo --model "provider/model" --max-steps 20
 
+# 选择主模型推理强度、系统提示词，以及这个会话允许使用的内置工具。
+swe-agent session config demo --reasoning-effort high --system-prompt-file prompts/system.md --builtin-tools read_file,list_dir
+
 # 查看保存的会话属性和配置，以 JSON 显示，不加载对话历史。
 swe-agent session show demo
 
@@ -45,7 +48,9 @@ swe-agent session list --limit 20 --offset 0
 swe-agent session list --limit 20 --offset 20
 ```
 
-配置修改支持 `--model`、`--base-url`、`--api-key-env`、`--compress-model`、`--context-token-limit`、`--keep-recent-messages`、`--max-steps`。`--api-key-env` 是密钥环境变量名，不是密钥值。多字段修改整体校验通过才保存；不传修改项会提示使用 `session show`。
+提示词文件的相对路径从 `config.toml` 所在目录算起。`--builtin-prompt` 恢复内置提示词，`--reasoning-effort default` 恢复主模型默认的推理强度。`--project-instructions` 和 `--no-project-instructions` 控制是否读取工作目录里的 `AGENTS.md`。`--builtin-tools` 替换整个内置工具列表，传 `none` 可以清空。
+
+会话还可以设置 `--model`、`--base-url`、`--api-key-env`、`--compress-model`、`--context-token-limit`、`--keep-recent-messages`、`--max-steps`。`--api-key-env` 填密钥的环境变量名。多字段修改整体校验通过才保存。
 
 创建会话时从全局配置复制默认值，之后全局配置变化不影响已有会话。工作目录在创建时确定。重复 ID、无效工作目录或不存在的会话都会报错。所有会话命令都要求已有数据库，不自动初始化；查询和修改已有会话不依赖全局配置文件或 `.env`，也不请求模型。
 

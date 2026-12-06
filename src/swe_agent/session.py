@@ -38,10 +38,12 @@ class Session:
 
 
 @dataclass(slots=True)
-class StoredMessage:
-    """历史消息及其存储信息；数据库 ID 不属于发给模型的消息内容。"""
+class StoredItem:
+    """一条历史记录。所属回复和预览标记只供本地使用。"""
 
-    message_id: int
+    item_id: int
     session_id: str
-    message: dict[str, Any]
+    response_id: str | None
+    item: dict[str, Any]
     created_at: datetime
+    output_is_preview: bool = False

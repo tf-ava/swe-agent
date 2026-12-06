@@ -50,9 +50,9 @@ class BootstrapTests(unittest.TestCase):
         self.paths.env_file.write_text("SWE_AGENT_API_KEY=test-only-secret\n", encoding="utf-8")
         store = SessionStore(self.paths)
         store.create_session("demo", self.root, load_app_config(self.paths).session_defaults)
-        store.append_message("demo", {"role": "user", "content": "保留历史"})
+        store.append_item("demo", {"role": "user", "content": "保留历史"})
         session = store.get_session("demo")
-        history = store.load_messages("demo")
+        history = store.load_items("demo")
         config_bytes = self.paths.config_file.read_bytes()
         env_bytes = self.paths.env_file.read_bytes()
         result = self.invoke("init")
@@ -60,7 +60,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(self.paths.config_file.read_bytes(), config_bytes)
         self.assertEqual(self.paths.env_file.read_bytes(), env_bytes)
         self.assertEqual(store.get_session("demo"), session)
-        self.assertEqual(store.load_messages("demo"), history)
+        self.assertEqual(store.load_items("demo"), history)
         self.assertNotIn("test-only-secret", result.output)
 
     def test_missing_resources_can_be_recreated_independently(self):

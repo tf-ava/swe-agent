@@ -3,9 +3,18 @@
 # 请求模型前，请按实际提供商修改模型名称和服务地址。
 [session_defaults]
 model = "provider/model"
+# 省略时使用主模型自己的推理强度。
+# reasoning_effort = "medium"
 base_url = "https://example.com/v1"
 api_key_env = "SWE_AGENT_API_KEY"
 compress_model = "provider/model"
 context_token_limit = 120000
 keep_recent_messages = 12
 max_steps = 15
+# 省略时使用内置提示词，相对路径从本配置文件所在目录算起。
+# system_prompt_file = "prompts/system.md"
+load_project_instructions = true
+enabled_builtin_tools = [
+    "read_file", "write_file", "list_dir", "patch_check", "delete_file",
+    "inspect_project", "search_text", "git_status", "git_diff", "run_command",
+]

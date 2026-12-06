@@ -85,6 +85,13 @@ def session_config(
     context_token_limit: Annotated[int | None, typer.Option(min=1, help="上下文压缩阈值。")] = None,
     keep_recent_messages: Annotated[int | None, typer.Option(min=1, help="压缩时保留的近期消息数。")] = None,
     max_steps: Annotated[int | None, typer.Option(min=1, help="单次运行最大步数。")] = None,
+    reasoning_effort: Annotated[str | None, typer.Option(help="主模型推理强度，default 恢复模型默认值。")] = None,
+    system_prompt_file: Annotated[str | None, typer.Option(help="系统提示词文件路径。")] = None,
+    builtin_prompt: Annotated[bool, typer.Option("--builtin-prompt", help="恢复内置系统提示词。")] = False,
+    load_project_instructions: Annotated[bool | None, typer.Option(
+        "--project-instructions/--no-project-instructions", help="是否读取工作目录中的 AGENTS.md。",
+    )] = None,
+    builtin_tools: Annotated[str | None, typer.Option(help="逗号分隔的内置工具名，none 清空列表。")] = None,
 ) -> None:
     """修改明确指定的配置项；全部校验通过后才保存。"""
     options = {
@@ -95,9 +102,20 @@ def session_config(
         "context_token_limit": context_token_limit,
         "keep_recent_messages": keep_recent_messages,
         "max_steps": max_steps,
+        "system_prompt_file": system_prompt_file,
+        "reasoning_effort": reasoning_effort,
+        "load_project_instructions": load_project_instructions,
     }
     # 只排除未传入的参数，让空字符串等无效输入正常进入配置校验。
     overrides = {name: value for name, value in options.items() if value is not None}
+    if builtin_prompt:
+        if system_prompt_file is not None:
+            raise typer.BadParameter("--builtin-prompt 与 --system-prompt-file 只能选一个")
+        overrides["system_prompt_file"] = None
+    if reasoning_effort == "default":
+        overrides["reasoning_effort"] = None
+    if builtin_tools is not None:
+        overrides["enabled_builtin_tools"] = [] if builtin_tools == "none" else builtin_tools.split(",")
     if not overrides:
         raise typer.BadParameter("请至少指定一个配置项；查看配置请使用 session show。")
     try:

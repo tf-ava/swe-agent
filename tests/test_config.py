@@ -14,9 +14,11 @@ from swe_agent.config import (
     ConfigError,
     SessionConfig,
     apply_config_overrides,
+    build_turn_config,
     load_app_config,
     resolve_app_paths,
 )
+from swe_agent.tools_new.catalog import BUILTIN_TOOLS
 
 
 TEMPLATE = Path(config_module.__file__).with_name("config.example.toml")
@@ -70,6 +72,10 @@ class ConfigTests(unittest.TestCase):
             config = load_app_config(self.paths)
         self.assertEqual(config.session_defaults.model, "provider/model")
         self.assertEqual(config.session_defaults.max_steps, 15)
+        self.assertIsNone(config.session_defaults.system_prompt_path(self.paths))
+        self.assertIsNone(config.session_defaults.reasoning_effort)
+        self.assertTrue(config.session_defaults.load_project_instructions)
+        self.assertCountEqual(config.session_defaults.enabled_builtin_tools, BUILTIN_TOOLS)
         self.assertFalse(self.paths.database_file.exists())
         self.assertFalse(self.paths.env_file.exists())
 
@@ -107,24 +113,43 @@ class ConfigTests(unittest.TestCase):
             {"keep_recent_messages": 0},
             {"max_steps": None},
             {"unknown_option": 1},
+            {"reasoning_effort": "quick"},
+            {"enabled_builtin_tools": ["read_file", "read_file"]},
+            {"enabled_builtin_tools": "read_file"},
+            {"system_prompt_file": " "},
+            {"load_project_instructions": "false"},
         ):
             with self.subTest(overrides=overrides):
                 with self.assertRaises(ValidationError):
                     apply_config_overrides(original, overrides)
 
-    def test_override_produces_independent_validated_snapshot(self):
+    def test_turn_only_overrides_model_and_effort_for_one_turn(self):
         self.write_config()
-        original = load_app_config(self.paths).session_defaults
-        turn = apply_config_overrides(original, {"model": "provider/other", "max_steps": 2})
+        original = apply_config_overrides(load_app_config(self.paths).session_defaults, {
+            "reasoning_effort": "low", "enabled_builtin_tools": ["read_file", "list_dir"],
+        })
+        turn = build_turn_config(original, model="provider/other", reasoning_effort="high")
         self.assertEqual(turn.model, "provider/other")
-        self.assertEqual(turn.max_steps, 2)
+        self.assertEqual(turn.reasoning_effort, "high")
+        self.assertEqual(turn.enabled_builtin_tools, ("read_file", "list_dir"))
         self.assertEqual(turn.compress_model, original.compress_model)
-        self.assertEqual(original.model, "provider/model")
-        self.assertEqual(original.max_steps, 15)
-        self.assertEqual(load_app_config(self.paths).session_defaults, original)
-        self.assertIsNot(apply_config_overrides(original, {}), original)
+        next_turn = build_turn_config(original)
+        self.assertEqual(next_turn, original)
+        self.assertIsNot(next_turn, original)
+        self.assertEqual((next_turn.model, next_turn.reasoning_effort), ("provider/model", "low"))
+        with self.assertRaises(TypeError):
+            build_turn_config(original, enabled_builtin_tools=[])
         with self.assertRaises(ValidationError):
             turn.max_steps = 20
+
+    def test_prompt_paths_use_config_directory(self):
+        self.write_config()
+        defaults = load_app_config(self.paths).session_defaults
+        relative = apply_config_overrides(defaults, {"system_prompt_file": "prompts/system.md"})
+        self.assertEqual(relative.system_prompt_path(self.paths), self.paths.data_dir / "prompts/system.md")
+        path = self.root / "custom.md"
+        absolute = apply_config_overrides(defaults, {"system_prompt_file": str(path)})
+        self.assertEqual(absolute.system_prompt_path(self.paths), path)
 
     def test_saved_configuration_validates_without_global_defaults(self):
         self.write_config()

@@ -11,6 +11,9 @@ compress_model = "provider/model"
 context_token_limit = 120000
 keep_recent_messages = 12
 max_steps = 15
+# 自动执行的最高风险等级。none 表示每次都要审批，可选 low、medium、high。
+# 当前没有命令沙箱。选 high 时，已启用的 run_command 可以直接在宿主机执行命令。
+auto_approve_level = "low"
 # 省略时使用内置提示词，相对路径从本配置文件所在目录算起。
 # system_prompt_file = "prompts/system.md"
 load_project_instructions = true

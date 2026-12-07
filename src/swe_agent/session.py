@@ -21,6 +21,16 @@ class SessionStatus(StrEnum):
 
 
 @dataclass(slots=True)
+class PendingTurn:
+    """审批后继续本轮所需的进度。两个 ID 都是本地历史记录 ID。"""
+
+    config: SessionConfig
+    turn_start_id: int
+    steps: int
+    pending_call_item_id: int
+
+
+@dataclass(slots=True)
 class Session:
     """从数据库读取的会话快照；修改该对象不会自动写回数据库。"""
 
@@ -34,7 +44,7 @@ class Session:
     summary_start_id: int | None
     summary_end_id: int | None
     token_usage: int
-    pending_toolcalls: list[dict[str, Any]]
+    pending_turn: PendingTurn | None
 
 
 @dataclass(slots=True)

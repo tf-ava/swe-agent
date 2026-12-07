@@ -77,6 +77,7 @@ class SessionConfig(BaseModel):
     context_token_limit: PositiveInteger
     keep_recent_messages: PositiveInteger
     max_steps: PositiveInteger
+    auto_approve_level: Literal["none", "low", "medium", "high"]
     system_prompt_file: NonEmptyString | None = None
     load_project_instructions: bool
     enabled_builtin_tools: tuple[NonEmptyString, ...]

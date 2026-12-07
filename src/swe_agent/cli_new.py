@@ -1,14 +1,20 @@
 """新版本命令入口；仅处理命令参数、功能调用和终端输出。"""
 
+import asyncio
 import json
+import os
+import re
+import shlex
+import textwrap
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import typer
 from pydantic import ValidationError
 
 from swe_agent.bootstrap import initialize_app
 from swe_agent.config import ConfigError, load_app_config, resolve_app_paths
+from swe_agent.session import SessionStatus, StoredItem
 from swe_agent.session_store import SessionStore, SessionStoreError
 
 
@@ -23,7 +29,7 @@ app.add_typer(session_app, name="session")
 
 @app.callback()
 def root() -> None:
-    """保留根命令层级，后续逐步注册 ask 和 chat 命令。"""
+    """管理会话并在会话的工作目录中执行任务。"""
 
 
 @app.command()
@@ -42,7 +48,119 @@ def init() -> None:
     typer.echo(f"密钥文件：{paths.env_file}")
     typer.echo(f"数据库：{paths.database_file}")
     typer.echo("请编辑 config.toml 中的模型和服务地址，并在 .env 中填写密钥。")
-    typer.echo("可使用 session create 创建空会话；ask 和 chat 将在后续检查点接入。")
+    typer.echo("使用 session create 创建会话，再用 ask --session 指定会话并提问。")
+
+
+def _parse_json(value: str) -> Any:
+    """模型可能返回不完整的参数，仍需向用户展示原文。"""
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def _brief(value: str) -> str:
+    line = " ".join(value.split())
+    return line if len(line) <= 160 else line[:159] + "…"
+
+
+async def _show_progress(event: dict[str, Any]) -> None:
+    kind = event["type"]
+    if kind == "model_started":
+        line = f"正在请求模型：{event['model']}"
+    elif kind == "summary_started":
+        line = f"正在生成历史摘要：{event['model']}"
+    elif kind == "assistant_message":
+        line = event["text"]
+    elif kind == "tool_started":
+        line = f"正在执行 {event['name']}（{event['call_id']}）"
+        args = _parse_json(event["arguments"])
+        if isinstance(args, dict):
+            detail = args.get("path") or args.get("command") or args.get("query")
+            if detail:
+                line += " " + _brief(str(detail))
+    elif kind == "tool_finished":
+        result = event["result"]
+        line = f"{event['call_id']} 执行成功"
+        if not result.get("success"):
+            reason = result.get("error") or result.get("stderr") or f"退出码 {result.get('exit_code')}"
+            line = f"{event['call_id']} 执行失败：" + _brief(reason)
+    else:
+        return
+    typer.echo(line, err=True)
+
+
+def _quote_arg(value: str) -> str:
+    """生成可复制的审批命令。Windows 使用 PowerShell 的单引号规则。"""
+    if os.name != "nt":
+        return shlex.quote(value)
+    if re.fullmatch(r"[\w./-]+", value):
+        return value
+    # PowerShell 也将弯单引号识别为引号。
+    return "'" + re.sub(r"['\u2018-\u201b]", r"\g<0>\g<0>", value) + "'"
+
+
+def _show_approval(session_id: str, workspace: Path, call: dict[str, str]) -> None:
+    typer.echo(f"等待审批：{call['name']}\n工作目录：{workspace}", err=True)
+    args = _parse_json(call["arguments"])
+    if (
+        call["name"] == "write_file" and isinstance(args, dict) and args.keys() == {"path", "content"}
+        and isinstance(args["content"], str) and args["content"].replace("\n", "").replace("\t", "").isprintable()
+    ):
+        typer.echo(f"目标文件：{json.dumps(args['path'], ensure_ascii=False)}", err=True)
+        typer.echo("写入以下完整内容（已有文件将被覆盖）：", err=True)
+        typer.echo(textwrap.indent(args["content"], "    ") if args["content"] else "    （空文件）", err=True)
+    else:
+        typer.echo(json.dumps(args, ensure_ascii=False, indent=2), err=True)
+    command = f"swe-agent ask --session {_quote_arg(session_id)}"
+    call_id = _quote_arg(call["call_id"])
+    typer.echo(f"\n批准：\n{command} --approve {call_id}\n拒绝：\n{command} --reject {call_id}", err=True)
+
+
+@app.command()
+def ask(
+    session_id: Annotated[str, typer.Option("--session", help="已有会话的 ID。")],
+    question: Annotated[str | None, typer.Argument(help="提交给模型的问题或任务。")] = None,
+    approve: Annotated[str | None, typer.Option(help="批准指定的工具调用，传入调用 ID。")] = None,
+    reject: Annotated[str | None, typer.Option(help="拒绝指定的工具调用，传入调用 ID。")] = None,
+    model: Annotated[str | None, typer.Option(help="仅本轮使用的模型。")] = None,
+    reasoning_effort: Annotated[str | None, typer.Option(help="仅本轮使用的推理强度。")] = None,
+) -> None:
+    """提交任务或处理待批调用。最终回答写入标准输出，进度写入标准错误。等待审批时退出码为 3。"""
+    if sum(value is not None for value in (question, approve, reject)) != 1:
+        raise typer.BadParameter("请在提问、--approve 和 --reject 中选择一项")
+    if question is None and (model is not None or reasoning_effort is not None):
+        raise typer.BadParameter("恢复任务时沿用原配置，不能指定 --model 或 --reasoning-effort")
+    if any(value is not None and not value.strip() for value in (question, approve, reject)):
+        raise typer.BadParameter("问题和调用 ID 不能为空")
+
+    # 只有执行 ask 时才需要加载模型客户端。
+    from swe_agent.orchestrator import resume_turn, run_turn
+
+    try:
+        paths = resolve_app_paths()
+        if question is not None:
+            result = asyncio.run(run_turn(
+                paths, session_id, question, model=model, reasoning_effort=reasoning_effort, on_event=_show_progress,
+            ))
+        else:
+            call_id = approve if approve is not None else reject
+            result = asyncio.run(resume_turn(
+                paths, session_id, call_id, approved=approve is not None, on_event=_show_progress,
+            ))
+        if result.pending_call is not None:
+            workspace = SessionStore(paths).get_session(session_id).workspace_root
+            _show_approval(session_id, workspace, result.pending_call)
+            raise typer.Exit(code=3)
+        if result.status != SessionStatus.COMPLETED:
+            typer.echo(result.message, err=True)
+            raise typer.Exit(code=1)
+        typer.echo(result.message)
+    except KeyboardInterrupt:
+        typer.echo("任务已中断。", err=True)
+        raise typer.Exit(code=130) from None
+    except (SessionStoreError, OSError, ValueError) as exc:
+        _exit_session_error(exc)
 
 
 def _exit_session_error(exc: Exception) -> NoReturn:
@@ -85,6 +203,9 @@ def session_config(
     context_token_limit: Annotated[int | None, typer.Option(min=1, help="上下文压缩阈值。")] = None,
     keep_recent_messages: Annotated[int | None, typer.Option(min=1, help="压缩时保留的近期消息数。")] = None,
     max_steps: Annotated[int | None, typer.Option(min=1, help="单次运行最大步数。")] = None,
+    auto_approve_level: Annotated[str | None, typer.Option(
+        help="自动执行的最高风险等级（none、low、medium、high）。high 允许已启用的命令工具直接在宿主机执行。",
+    )] = None,
     reasoning_effort: Annotated[str | None, typer.Option(help="主模型推理强度，default 恢复模型默认值。")] = None,
     system_prompt_file: Annotated[str | None, typer.Option(help="系统提示词文件路径。")] = None,
     builtin_prompt: Annotated[bool, typer.Option("--builtin-prompt", help="恢复内置系统提示词。")] = False,
@@ -102,6 +223,7 @@ def session_config(
         "context_token_limit": context_token_limit,
         "keep_recent_messages": keep_recent_messages,
         "max_steps": max_steps,
+        "auto_approve_level": auto_approve_level,
         "system_prompt_file": system_prompt_file,
         "reasoning_effort": reasoning_effort,
         "load_project_instructions": load_project_instructions,
@@ -146,6 +268,46 @@ def session_show(
         "config": session.config.model_dump(),
     }
     typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _history_text(record: StoredItem) -> str:
+    item = record.item
+    kind = item.get("type", "message")
+    if kind == "reasoning":
+        return "推理记录（内容省略）"
+    if kind == "function_call":
+        args = json.dumps(_parse_json(item["arguments"]), ensure_ascii=False, indent=2)
+        return f"调用 {item['name']}（{item['call_id']}）\n{args}"
+    if kind == "function_call_output":
+        body = item["output"]
+        if record.output_is_preview:
+            body += "\n（仅显示开头，原文保存在会话历史中）"
+        else:
+            body = json.dumps(_parse_json(body), ensure_ascii=False, indent=2)
+        return f"工具结果（{item['call_id']}）\n{body}"
+    role = "用户" if item["role"] == "user" else "助手"
+    content = item["content"]
+    if isinstance(content, list):
+        content = "\n".join(part.get("text") or part.get("refusal", "") for part in content)
+    return f"{role}\n{content}"
+
+
+@session_app.command("history")
+def session_history(
+    session_id: Annotated[str, typer.Argument(help="已有会话的 ID。")],
+) -> None:
+    """按记录顺序展示会话历史。较长的工具结果只显示开头。"""
+    try:
+        store = SessionStore(resolve_app_paths())
+        after_id = 0
+        while page := store.load_items(session_id, after_id=after_id, preview=True):
+            for record in page:
+                typer.echo(f"[{record.item_id}] {_history_text(record)}\n")
+            after_id = page[-1].item_id
+        if not after_id:
+            typer.echo("当前会话没有历史记录。")
+    except (SessionStoreError, OSError, ValueError) as exc:
+        _exit_session_error(exc)
 
 
 @session_app.command("list")

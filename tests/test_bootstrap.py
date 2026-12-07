@@ -102,7 +102,6 @@ class BootstrapTests(unittest.TestCase):
             initialize_app(self.paths)
         with closing(sqlite3.connect(self.paths.database_file)) as conn:
             self.assertEqual(conn.execute("SELECT * FROM legacy_data").fetchall(), [("keep",)])
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
         self.assertFalse(self.paths.env_file.exists())
 
     def test_directory_in_place_of_file_is_rejected(self):

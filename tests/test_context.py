@@ -121,9 +121,11 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         self.store.append_item("demo", extra)
         return first, ids, start, [user, extra]
 
-    def context_for(self, start, limit, keep=2):
+    def context_for(self, start, limit, keep=2, *, on_event=None):
         config = apply_config_overrides(self.config, {"context_token_limit": limit, "keep_recent_messages": keep})
-        return TurnContext(self.session, config, self.paths, {"read_file": READ_FILE}, self.store, start)
+        return TurnContext(
+            self.session, config, self.paths, {"read_file": READ_FILE}, self.store, start, on_event=on_event,
+        )
 
     def summary_reply(self, text):
         return ModelReply(
@@ -196,6 +198,25 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("已经读过两个文件", model.await_args.args[2][-1]["content"])
             self.assertNotIn("c1c1", model.await_args.args[2][-1]["content"])
             self.assertEqual(self.store.get_session("demo").summary_start_id, first)
+
+    async def test_summary_event_only_precedes_an_actual_summary_request(self):
+        _, _, start, _ = self.make_history()
+        events = []
+
+        async def report(event):
+            model.assert_not_awaited()
+            events.append(event)
+
+        with patch("swe_agent.context.request_model", return_value=self.summary_reply("摘要")) as model:
+            await self.context_for(start, 20000, on_event=report).build_request()
+            self.assertEqual(events, [])
+            context = self.context_for(start, 2800, on_event=report)
+            await context.build_request()
+            await context.build_request()
+            model.assert_awaited_once()
+        self.assertEqual(events, [
+            {"type": "summary_started", "session_id": "demo", "model": self.config.compress_model},
+        ])
 
     async def test_too_large_or_protected_tool_group_never_calls_model(self):
         first, _, start, _ = self.make_history()

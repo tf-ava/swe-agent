@@ -3,16 +3,17 @@
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 
 from pydantic import ValidationError
 
 import swe_agent.config as config_module
-from swe_agent.config import AppPaths, load_app_config
-from swe_agent.session import SessionStatus
+from swe_agent.config import AppPaths, build_turn_config, load_app_config
+from swe_agent.session import PendingTurn, SessionStatus
 from swe_agent.session_store import (
-    SCHEMA_VERSION,
     TOOL_PREVIEW_CHARS,
     SessionAlreadyExistsError,
     SessionNotFoundError,
@@ -54,7 +55,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(restored.config, self.config)
         self.assertEqual(restored.status, SessionStatus.IDLE)
         self.assertEqual(restored.token_usage, 0)
-        self.assertEqual(restored.pending_toolcalls, [])
+        self.assertIsNone(restored.pending_turn)
         self.assertIsNone(restored.summary)
         self.assertIsNone(restored.summary_start_id)
         self.assertIsNone(restored.summary_end_id)
@@ -79,7 +80,8 @@ class SessionStoreTests(unittest.TestCase):
             lambda: self.store.load_items("missing"),
             lambda: self.store.update_config("missing", {"max_steps": 2}),
             lambda: self.store.append_item("missing", {"role": "user", "content": "你好"}),
-            lambda: self.store.update_state("missing", status=SessionStatus.RUNNING),
+            lambda: self.store.start_turn("missing", "你好"),
+            lambda: self.store.add_token_usage("missing", 1),
             lambda: self.store.save_summary("missing", "总结", 1, 1),
         )
         for operation in operations:
@@ -205,29 +207,118 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(self.store.load_items("demo"), [])
         self.assertEqual(self.store.get_session("demo"), original)
 
-    def test_state_updates_accumulate_usage_and_clear_pending(self):
+    def test_start_and_finish_turn(self):
         self.create()
-        pending = [{"type": "function_call", "call_id": "call_1", "name": "write_file", "arguments": "{}"}]
-        self.store.append_response("demo", pending)
-        waiting = self.store.update_state(
-            "demo", status=SessionStatus.WAITING_APPROVAL,
-            token_usage_delta=10, pending_toolcalls=pending,
-        )
-        self.assertEqual(waiting.pending_toolcalls, pending)
-        self.assertEqual([record.item for record in self.store.load_items("demo")], pending)
-        completed = self.store.update_state(
-            "demo", status=SessionStatus.COMPLETED, token_usage_delta=5, pending_toolcalls=[]
-        )
-        self.assertEqual(completed.token_usage, 15)
-        self.assertEqual(completed.pending_toolcalls, [])
-        self.assertEqual(completed.status, SessionStatus.COMPLETED)
-        for arguments in (
-            {"token_usage_delta": -1}, {"token_usage_delta": True},
-            {"status": "unknown"}, {"pending_toolcalls": ["invalid"]},
-        ):
-            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
-                self.store.update_state("demo", **arguments)
-        self.assertEqual(self.store.get_session("demo"), completed)
+        for status in (SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.CANCELLED):
+            first = self.store.start_turn("demo", "检查文件")
+            self.assertEqual(self.store.get_session("demo").status, SessionStatus.RUNNING)
+            question = self.store.load_items("demo")[-1]
+            self.assertEqual(question.item_id, first)
+            self.assertEqual(question.item, {"role": "user", "content": "检查文件"})
+            self.store.finish_turn("demo", status)
+            self.assertEqual(self.store.get_session("demo").status, status)
+
+    def test_start_rolls_back_status_when_question_cannot_be_saved(self):
+        original = self.create()
+        self.execute_sql("""CREATE TRIGGER fail_insert BEFORE INSERT ON messages
+            BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+        with self.assertRaises(SessionStoreError):
+            self.store.start_turn("demo", "不会写入")
+        self.assertEqual(self.store.get_session("demo"), original)
+
+    def test_reopen_and_resume_from_middle_of_reply(self):
+        self.create()
+        first = self.store.start_turn("demo", "读文件，修改，再读一次")
+        read = {"type": "function_call", "name": "read_file", "arguments": "{}", "call_id": "c1"}
+        write = {"type": "function_call", "name": "write_file", "arguments": '{"path":"a"}', "call_id": "c2"}
+        last = {**read, "call_id": "c3"}
+        ids = self.store.append_response("demo", [read, write, {"type": "reasoning", "summary": []}, last])
+        self.store.append_item("demo", {"type": "function_call_output", "call_id": "c1", "output": "原文"})
+        config = build_turn_config(self.config, model="temporary", reasoning_effort="high")
+        pending = PendingTurn(config, first, steps=2, pending_call_item_id=ids[1])
+        self.store.pause_turn("demo", pending)
+        self.store.update_config("demo", {"model": "next-turn"})
+
+        store = SessionStore(self.paths)
+        waiting = store.get_session("demo")
+        self.assertEqual(waiting.status, SessionStatus.WAITING_APPROVAL)
+        self.assertEqual(waiting.pending_turn, pending)
+        with self.assertRaises(SessionStoreError):
+            store.start_turn("demo", "不能插入新问题")
+        with self.assertRaises(SessionStoreError):
+            store.resume_turn("demo", "c3")
+        self.assertEqual(store.get_session("demo"), waiting)
+        self.assertEqual(len(store.load_items("demo")), 6)
+
+        restored = store.resume_turn("demo", "c2")
+        self.assertEqual(restored, pending)
+        running = store.get_session("demo")
+        self.assertEqual(running.status, SessionStatus.RUNNING)
+        self.assertIsNone(running.pending_turn)
+        self.assertEqual(running.config.model, "next-turn")
+        store.append_response("demo", [{**read, "call_id": "later"}])
+        calls = store.load_remaining_calls("demo", restored.pending_call_item_id)
+        self.assertEqual([r.item_id for r in calls], [ids[1], ids[3]])
+        self.assertEqual([r.item for r in calls], [write, last])
+
+    def test_pause_requires_a_call_in_this_session_and_cancel_clears_it(self):
+        self.create("a")
+        self.create("b")
+        first = self.store.start_turn("a", "修改文件")
+        call = {"type": "function_call", "name": "write_file", "arguments": "{}", "call_id": "c1"}
+        other = self.store.append_response("b", [call])[0]
+        for invalid in (first, other):
+            with self.assertRaises(SessionStoreError):
+                self.store.pause_turn("a", PendingTurn(self.config, first, 1, invalid))
+            self.assertEqual(self.store.get_session("a").status, SessionStatus.RUNNING)
+        current = self.store.append_response("a", [call])[0]
+        self.store.pause_turn("a", PendingTurn(self.config, first, 1, current))
+        self.store.finish_turn("a", SessionStatus.CANCELLED)
+        session = self.store.get_session("a")
+        self.assertEqual(session.status, SessionStatus.CANCELLED)
+        self.assertIsNone(session.pending_turn)
+
+    def test_concurrent_start_and_resume_only_succeed_once(self):
+        self.create()
+
+        def race(operation, expected_error):
+            ready = Barrier(2)
+
+            def attempt():
+                store = SessionStore(self.paths)
+                ready.wait(timeout=5)
+                try:
+                    return operation(store)
+                except SessionStoreError as exc:
+                    self.assertIn(expected_error, str(exc))
+                    return None
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                tasks = [pool.submit(attempt) for _ in range(2)]
+                results = [task.result() for task in tasks]
+            successes = [result for result in results if result is not None]
+            self.assertEqual(len(successes), 1)
+            return successes[0]
+
+        first = race(lambda store: store.start_turn("demo", "修改文件"), "已有未结束的任务")
+        self.assertEqual(len(self.store.load_items("demo")), 1)
+        call = {"type": "function_call", "name": "write_file", "arguments": "{}", "call_id": "c1"}
+        item_id = self.store.append_response("demo", [call])[0]
+        pending = PendingTurn(self.config, first, 1, item_id)
+        self.store.pause_turn("demo", pending)
+        restored = race(lambda store: store.resume_turn("demo", "c1"), "没有待批调用")
+        self.assertEqual(restored, pending)
+
+    def test_token_usage_accumulates_without_changing_status(self):
+        self.create()
+        self.store.add_token_usage("demo", 10)
+        self.store.add_token_usage("demo", 5)
+        for invalid in (-1, True):
+            with self.assertRaises(ValueError):
+                self.store.add_token_usage("demo", invalid)
+        session = self.store.get_session("demo")
+        self.assertEqual(session.token_usage, 15)
+        self.assertEqual(session.status, SessionStatus.IDLE)
 
     def test_summary_range_is_saved_atomically_without_modifying_history(self):
         self.create("a")
@@ -264,7 +355,6 @@ class SessionStoreTests(unittest.TestCase):
         initialize_database(self.paths)
         self.assertEqual(self.store.get_session("demo"), before)
         self.assertEqual(self.store.load_items("demo"), history)
-        self.assertEqual(self.execute_sql("PRAGMA user_version")[0][0], SCHEMA_VERSION)
 
     def test_missing_database_is_not_created_by_ordinary_connections(self):
         paths = AppPaths(self.root / "uninitialized")
@@ -298,13 +388,8 @@ class SessionStoreTests(unittest.TestCase):
                 operation()
         with closing(sqlite3.connect(paths.database_file)) as conn:
             self.assertEqual(conn.execute("SELECT * FROM sessions").fetchall(), [("legacy",)])
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
 
-    def test_wrong_version_missing_table_and_invalid_file_are_rejected(self):
-        self.execute_sql("PRAGMA user_version = 999")
-        with self.assertRaises(SessionStoreError):
-            SessionStore(self.paths)
-        self.execute_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    def test_missing_table_and_invalid_file_are_rejected(self):
         self.execute_sql("DROP TABLE messages")
         with self.assertRaises(SessionStoreError):
             SessionStore(self.paths)

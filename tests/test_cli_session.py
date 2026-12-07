@@ -81,6 +81,7 @@ class SessionCommandTests(unittest.TestCase):
             "config", "demo", "--model", "provider/other", "--base-url", "https://new.example/v1",
             "--api-key-env", "CUSTOM_API_KEY", "--compress-model", "provider/summary",
             "--context-token-limit", "10000", "--keep-recent-messages", "6", "--max-steps", "3",
+            "--auto-approve-level", "medium",
             "--reasoning-effort", "high", "--system-prompt-file", "prompts/system.md",
             "--no-project-instructions", "--builtin-tools", "read_file,list_dir",
         )
@@ -90,6 +91,7 @@ class SessionCommandTests(unittest.TestCase):
             "model": "provider/other", "base_url": "https://new.example/v1",
             "api_key_env": "CUSTOM_API_KEY", "compress_model": "provider/summary",
             "context_token_limit": 10000, "keep_recent_messages": 6, "max_steps": 3,
+            "auto_approve_level": "medium",
             "reasoning_effort": "high", "system_prompt_file": "prompts/system.md",
             "load_project_instructions": False, "enabled_builtin_tools": ("read_file", "list_dir"),
         })
@@ -118,6 +120,7 @@ class SessionCommandTests(unittest.TestCase):
         original = self.create()
         for arguments in (
             ("--max-steps", "0"),
+            ("--auto-approve-level", "invalid"),
             ("--model", ""),
             ("--model", "provider/unsaved", "--base-url", "invalid"),
             ("--api-key-env", "invalid variable"),
@@ -157,6 +160,42 @@ class SessionCommandTests(unittest.TestCase):
         self.assertNotIn("history-not-for-show", result.output)
         self.assertNotIn("not-for-display", result.output)
 
+    def test_history_shows_messages_calls_and_results_without_encrypted_reasoning(self):
+        self.create()
+        self.assertIn("没有历史记录", self.invoke("history", "demo").stdout)
+        first = self.store.append_item("demo", {"role": "user", "content": "检查文件"})
+        self.store.append_response("demo", [
+            {"type": "reasoning", "encrypted_content": "private-reasoning"},
+            {"type": "function_call", "name": "read_file", "call_id": "c1", "arguments": '{"path":"a.txt"}'},
+        ])
+        self.store.append_item("demo", {
+            "type": "function_call_output", "call_id": "c1", "output": '{"success":false,"error":"已跳过"}',
+        })
+        self.store.append_response("demo", [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "检查结束"}]},
+        ])
+        self.paths.config_file.unlink()
+        result = self.invoke("history", "demo")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"[{first}] 用户", result.stdout)
+        self.assertNotIn("private-reasoning", result.stdout)
+        self.assertEqual(result.stdout.count("c1"), 2)
+        markers = ["检查文件", "read_file", "a.txt", "已跳过", "检查结束"]
+        positions = [result.stdout.index(text) for text in markers]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_history_reads_all_pages_and_marks_long_output_preview(self):
+        self.create()
+        self.store.append_response("demo", [{"type": "reasoning"} for _ in range(100)])
+        self.store.append_item("demo", {
+            "type": "function_call_output", "call_id": "long", "output": "开头" + "中" * 3000 + "末尾",
+        })
+        result = self.invoke("history", "demo")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("开头", result.stdout)
+        self.assertIn("仅显示开头", result.stdout)
+        self.assertNotIn("末尾", result.stdout)
+
     def test_existing_session_commands_work_without_global_config_and_env(self):
         self.create()
         self.paths.config_file.unlink()
@@ -180,7 +219,7 @@ class SessionCommandTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_sessions()), 1)
 
     def test_unknown_session_is_never_created(self):
-        for arguments in (("show", "missing"), ("config", "missing", "--max-steps", "2")):
+        for arguments in (("show", "missing"), ("history", "missing"), ("config", "missing", "--max-steps", "2")):
             with self.subTest(arguments=arguments):
                 result = self.invoke(*arguments)
                 self.assertNotEqual(result.exit_code, 0)

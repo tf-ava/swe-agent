@@ -72,6 +72,7 @@ class ConfigTests(unittest.TestCase):
             config = load_app_config(self.paths)
         self.assertEqual(config.session_defaults.model, "provider/model")
         self.assertEqual(config.session_defaults.max_steps, 15)
+        self.assertEqual(config.session_defaults.auto_approve_level, "low")
         self.assertIsNone(config.session_defaults.system_prompt_path(self.paths))
         self.assertIsNone(config.session_defaults.reasoning_effort)
         self.assertTrue(config.session_defaults.load_project_instructions)
@@ -112,6 +113,7 @@ class ConfigTests(unittest.TestCase):
             {"context_token_limit": -1},
             {"keep_recent_messages": 0},
             {"max_steps": None},
+            {"auto_approve_level": "all"},
             {"unknown_option": 1},
             {"reasoning_effort": "quick"},
             {"enabled_builtin_tools": ["read_file", "read_file"]},

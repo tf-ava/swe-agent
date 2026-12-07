@@ -1,0 +1,209 @@
+"""推进一轮对话，将模型回复和工具结果按顺序写入会话历史。"""
+
+import asyncio
+import json
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+from swe_agent.config import AppPaths, ReasoningEffort, SessionConfig, build_turn_config
+from swe_agent.context import EventCallback, TurnContext
+from swe_agent.model_client import request_model
+from swe_agent.session import PendingTurn, Session, SessionStatus
+from swe_agent.session_store import SessionStore
+from swe_agent.tools_new.catalog import select_builtin_tools
+from swe_agent.tools_new.execution import format_tool_output
+from swe_agent.tools_new.spec import ToolSpec
+
+
+_RISK = {"none": 0, "low": 1, "medium": 2, "high": 3}
+ToolCall = tuple[int, dict[str, Any]]
+
+
+@dataclass(slots=True)
+class TurnResult:
+    status: SessionStatus
+    message: str
+    pending_call: dict[str, str] | None = None
+
+
+def _waiting(call: dict[str, Any]) -> TurnResult:
+    pending = {key: call[key] for key in ("call_id", "name", "arguments")}
+    return TurnResult(SessionStatus.WAITING_APPROVAL, "等待审批", pending)
+
+
+async def run_turn(
+    paths: AppPaths,
+    session_id: str,
+    question: str,
+    *,
+    model: str | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
+    on_event: EventCallback | None = None,
+) -> TurnResult:
+    """开始新任务。会话正在等待审批时，只返回待批操作。"""
+    store = SessionStore(paths)
+    session = store.get_session(session_id)
+    if session.pending_turn is not None:
+        calls = store.load_remaining_calls(session_id, session.pending_turn.pending_call_item_id)
+        return _waiting(calls[0].item)
+
+    config = build_turn_config(session.config, model=model, reasoning_effort=reasoning_effort)
+    turn_start_id = store.start_turn(session_id, question)
+    return await _run_loop(paths, store, session, config, turn_start_id, on_event=on_event)
+
+
+async def resume_turn(
+    paths: AppPaths, session_id: str, call_id: str, *, approved: bool, on_event: EventCallback | None = None,
+) -> TurnResult:
+    """审批决定只适用于当前调用，后续调用仍按原配置判断。"""
+    if not isinstance(approved, bool):
+        raise ValueError("请明确批准或拒绝当前调用")
+    store = SessionStore(paths)
+    session = store.get_session(session_id)
+    pending = store.resume_turn(session_id, call_id)
+    return await _run_loop(
+        paths, store, session, pending.config, pending.turn_start_id,
+        steps=pending.steps, pending_call_item_id=pending.pending_call_item_id, approved=approved,
+        on_event=on_event,
+    )
+
+
+async def _run_loop(
+    paths: AppPaths, store: SessionStore, session: Session, config: SessionConfig, turn_start_id: int,
+    *, steps: int = 0, pending_call_item_id: int | None = None, approved: bool | None = None,
+    on_event: EventCallback | None = None,
+) -> TurnResult:
+    session_id = session.session_id
+    # 结果写入历史后就移除对应调用。取消时只需处理还没有结果的调用。
+    calls: deque[ToolCall] = deque()
+    try:
+        tools = select_builtin_tools(config.enabled_builtin_tools)
+        context = None
+        if pending_call_item_id is not None:
+            remaining = store.load_remaining_calls(session_id, pending_call_item_id)
+            calls.extend((record.item_id, record.item) for record in remaining)
+
+        while True:
+            # 恢复时先处理上一批调用，即使本轮已经用完模型请求次数。
+            if calls:
+                await _process_calls(store, session, tools, config.auto_approve_level, calls, approved, on_event)
+                approved = None
+                if calls:
+                    item_id, call = calls[0]
+                    store.pause_turn(session_id, PendingTurn(config, turn_start_id, steps, item_id))
+                    return _waiting(call)
+
+            if steps >= config.max_steps:
+                result = TurnResult(SessionStatus.FAILED, f"已达到本轮步数上限（{config.max_steps} 步）")
+                break
+
+            if context is None:
+                context = TurnContext(session, config, paths, tools, store, turn_start_id, on_event=on_event)
+            items, schemas = await context.build_request()
+            if on_event is not None:
+                await on_event({"type": "model_started", "session_id": session_id, "model": config.model})
+            reply = await request_model(config, paths, items, tools=schemas)
+            steps += 1
+            if reply.usage and reply.usage.get("total_tokens"):
+                store.add_token_usage(session_id, reply.usage["total_tokens"])
+            ids = store.append_response(session_id, reply.output) if reply.output else []
+            calls.extend((i, item) for i, item in zip(ids, reply.output) if item["type"] == "function_call")
+
+            if reply.status != "completed":
+                reason = reply.incomplete_reason or (reply.error or {}).get("message") or reply.status
+                _skip_remaining(store, session_id, calls, "模型回复未完成")
+                result = TurnResult(SessionStatus.FAILED, f"模型回复未完成：{reason}")
+                break
+
+            messages = (item for item in reply.output if item["type"] == "message")
+            if not calls:
+                answer = "\n".join(_message_text(item) for item in messages).strip()
+                if answer:
+                    result = TurnResult(SessionStatus.COMPLETED, answer)
+                else:
+                    result = TurnResult(SessionStatus.FAILED, "模型没有返回回答或工具调用")
+                break
+            if on_event is not None:
+                for item in messages:
+                    text = _message_text(item)
+                    if text:
+                        await on_event({"type": "assistant_message", "session_id": session_id, "text": text})
+    except asyncio.CancelledError:
+        _skip_remaining(store, session_id, calls, "任务已取消")
+        store.finish_turn(session_id, SessionStatus.CANCELLED)
+        raise
+    except Exception as exc:
+        _skip_remaining(store, session_id, calls, "任务失败")
+        result = TurnResult(SessionStatus.FAILED, str(exc) or type(exc).__name__)
+
+    store.finish_turn(session_id, result.status)
+    return result
+
+
+async def _process_calls(
+    store: SessionStore, session: Session, tools: dict[str, ToolSpec], auto_approve_level: str,
+    calls: deque[ToolCall], approved: bool | None, on_event: EventCallback | None,
+) -> None:
+    """按顺序移除已处理的调用，遇到待批项时将它留在队首。"""
+    session_id = session.session_id
+    if approved is False:
+        _fail_current(store, session_id, calls, "用户已拒绝")
+        _skip_remaining(store, session_id, calls, "同批调用被拒绝")
+        return
+
+    approved_id = calls[0][0] if approved else None
+    while calls:
+        item_id, call = calls[0]
+        name = call["name"]
+        call_id = call["call_id"]
+        spec = tools.get(name)
+        if spec is None:
+            _fail_current(store, session_id, calls, f"本轮无法使用工具 {name}")
+            continue
+        if item_id != approved_id and _RISK[spec.risk_level] > _RISK[auto_approve_level]:
+            return
+
+        if on_event is not None:
+            await on_event({
+                "type": "tool_started", "session_id": session_id, "call_id": call_id,
+                "name": name, "arguments": call["arguments"],
+            })
+        try:
+            output = await spec.execute(session.workspace_root, call_id, call["arguments"])
+        except asyncio.CancelledError:
+            _fail_current(store, session_id, calls, "工具执行被取消")
+            raise
+        except Exception as exc:
+            output = format_tool_output(call_id, {"success": False, "error": str(exc) or type(exc).__name__})
+
+        store.append_item(session_id, output)
+        calls.popleft()
+        if on_event is not None:
+            await on_event({
+                "type": "tool_finished", "session_id": session_id, "call_id": call_id,
+                "result": json.loads(output["output"]),
+            })
+        # 文件工具可能全程同步执行。让其他协程有机会在下一次调用前取消任务。
+        await asyncio.sleep(0)
+
+
+def _fail_current(store: SessionStore, session_id: str, calls: deque[ToolCall], reason: str) -> None:
+    _, call = calls[0]
+    store.append_item(session_id, format_tool_output(call["call_id"], {"success": False, "error": reason}))
+    calls.popleft()
+
+
+def _skip_remaining(store: SessionStore, session_id: str, calls: deque[ToolCall], reason: str) -> None:
+    while calls:
+        _fail_current(store, session_id, calls, f"{reason}，已跳过调用")
+
+
+def _message_text(item: dict[str, Any]) -> str:
+    parts = []
+    for part in item["content"]:
+        if part["type"] == "output_text":
+            parts.append(part["text"])
+        elif part["type"] == "refusal":
+            parts.append(part["refusal"])
+    return "\n".join(parts).strip()

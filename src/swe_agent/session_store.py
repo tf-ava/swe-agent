@@ -11,17 +11,19 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
+from pydantic import TypeAdapter
+
 from swe_agent.config import AppPaths, SessionConfig, apply_config_overrides
-from swe_agent.session import Session, SessionStatus, StoredItem
+from swe_agent.session import PendingTurn, Session, SessionStatus, StoredItem
 
 
-SCHEMA_VERSION = 2
+_PENDING_TURN = TypeAdapter(PendingTurn)
 # 按字符计，只影响历史预览，原文完整保留。
 TOOL_PREVIEW_CHARS = 2048
 _TABLE_COLUMNS = {
     "sessions": {
         "id", "workspace_root", "config_json", "status", "created_at", "updated_at",
-        "summary", "summary_start_id", "summary_end_id", "token_usage", "pending_toolcalls",
+        "summary", "summary_start_id", "summary_end_id", "token_usage", "pending_turn",
     },
     "messages": {"id", "session_id", "response_id", "item_json", "full_output", "created_at"},
 }
@@ -40,7 +42,7 @@ _SCHEMA = (
         summary_start_id INTEGER,
         summary_end_id INTEGER,
         token_usage INTEGER NOT NULL DEFAULT 0 CHECK (token_usage >= 0),
-        pending_toolcalls TEXT NOT NULL DEFAULT '[]',
+        pending_turn TEXT,
         CHECK (
             (summary IS NULL AND summary_start_id IS NULL AND summary_end_id IS NULL)
             OR (summary IS NOT NULL AND summary_start_id IS NOT NULL
@@ -84,11 +86,6 @@ def _dump(value: Any) -> str:
 
 
 def _check_schema(conn: sqlite3.Connection) -> None:
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version != SCHEMA_VERSION:
-        raise SessionStoreError(
-            f"Unsupported database schema version: {version}; expected {SCHEMA_VERSION}"
-        )
     for table, required_columns in _TABLE_COLUMNS.items():
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if not required_columns.issubset(columns):
@@ -101,11 +98,7 @@ def _check_schema(conn: sqlite3.Connection) -> None:
 
 
 def initialize_database(paths: AppPaths) -> None:
-    """显式初始化数据库，供未来的 init 命令调用；不创建父目录。
-
-    已初始化的兼容数据库仅检查结构。空数据库可继续初始化，
-    有旧表或其他结构的数据库会报错，不迁移、不覆盖。
-    """
+    """为空数据库建表。已有数据库只检查结构，不覆盖数据。"""
     if not paths.data_dir.is_dir():
         raise SessionStoreError(f"Data directory does not exist: {paths.data_dir}")
     try:
@@ -113,18 +106,16 @@ def initialize_database(paths: AppPaths) -> None:
     except sqlite3.OperationalError as exc:
         raise SessionStoreError(f"Cannot open database: {paths.database_file}") from exc
     try:
-        # 显式事务保证建表和版本号一起提交，并串行化重复初始化。
+        # 检查和建表放在同一事务中，避免并发初始化时重复建表。
         conn.execute("BEGIN IMMEDIATE")
         tables = conn.execute(
             "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
         ).fetchall()
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if tables or version:
+        if tables:
             _check_schema(conn)
         else:
             for statement in _SCHEMA:
                 conn.execute(statement)
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
         conn.execute("PRAGMA journal_mode = WAL")
     except sqlite3.DatabaseError as exc:
@@ -185,9 +176,7 @@ class SessionStore:
     def _decode_session(row: sqlite3.Row) -> Session:
         try:
             config = SessionConfig.model_validate_json(row["config_json"])
-            pending = json.loads(row["pending_toolcalls"])
-            if not isinstance(pending, list) or any(not isinstance(item, dict) for item in pending):
-                raise ValueError("invalid pending tool calls")
+            pending = row["pending_turn"]
             return Session(
                 session_id=row["id"],
                 workspace_root=Path(row["workspace_root"]),
@@ -199,7 +188,7 @@ class SessionStore:
                 summary_start_id=row["summary_start_id"],
                 summary_end_id=row["summary_end_id"],
                 token_usage=row["token_usage"],
-                pending_toolcalls=pending,
+                pending_turn=_PENDING_TURN.validate_json(pending) if pending is not None else None,
             )
         except (ValueError, TypeError) as exc:
             raise SessionStoreError(f"Invalid stored session: {row['id']}") from exc
@@ -296,20 +285,37 @@ class SessionStore:
         with self._connect(write=True) as conn:
             self._get_row(conn, session_id)
             now = _now()
-            ids = []
-            for item in items:
-                full_output = None
-                if item.get("type") == "function_call_output" and len(item["output"]) > TOOL_PREVIEW_CHARS:
-                    full_output = item["output"]
-                    item = {**item, "output": full_output[:TOOL_PREVIEW_CHARS]}
-                cursor = conn.execute(
-                    """INSERT INTO messages (session_id, response_id, item_json, full_output, created_at)
-                    VALUES (?, ?, ?, ?, ?)""",
-                    (session_id, response_id, _dump(item), full_output, now),
-                )
-                ids.append(int(cursor.lastrowid))
+            ids = [self._insert_item(conn, session_id, item, response_id, now) for item in items]
             conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
             return ids
+
+    @staticmethod
+    def _insert_item(
+        conn: sqlite3.Connection, session_id: str, item: dict[str, Any], response_id: str | None, now: str,
+    ) -> int:
+        full_output = None
+        if item.get("type") == "function_call_output" and len(item["output"]) > TOOL_PREVIEW_CHARS:
+            full_output = item["output"]
+            item = {**item, "output": full_output[:TOOL_PREVIEW_CHARS]}
+        cursor = conn.execute(
+            """INSERT INTO messages (session_id, response_id, item_json, full_output, created_at)
+            VALUES (?, ?, ?, ?, ?)""",
+            (session_id, response_id, _dump(item), full_output, now),
+        )
+        return int(cursor.lastrowid)
+
+    @staticmethod
+    def _decode_item(session_id: str, row: sqlite3.Row) -> StoredItem:
+        try:
+            item = json.loads(row["item_json"])
+            if not isinstance(item, dict):
+                raise ValueError("Expected an item object")
+            return StoredItem(
+                item_id=row["id"], session_id=session_id, response_id=row["response_id"],
+                item=item, created_at=datetime.fromisoformat(row["created_at"]),
+            )
+        except (ValueError, TypeError) as exc:
+            raise SessionStoreError(f"Invalid stored item: {row['id']}") from exc
 
     def load_items(
         self, session_id: str, *, after_id: int = 0, through_id: int | None = None,
@@ -331,20 +337,40 @@ class SessionStore:
             ).fetchall()
             result = []
             for row in rows:
-                try:
-                    item = json.loads(row["item_json"])
-                    if not isinstance(item, dict):
-                        raise ValueError("Expected an item object")
-                    if row["body"] is not None:
-                        item["output"] = row["body"]
-                    result.append(StoredItem(
-                        item_id=row["id"], session_id=session_id, response_id=row["response_id"],
-                        item=item, created_at=datetime.fromisoformat(row["created_at"]),
-                        output_is_preview=preview and bool(row["has_body"]),
-                    ))
-                except (ValueError, TypeError) as exc:
-                    raise SessionStoreError(f"Invalid stored item: {row['id']}") from exc
+                record = self._decode_item(session_id, row)
+                if row["body"] is not None:
+                    record.item["output"] = row["body"]
+                record.output_is_preview = preview and bool(row["has_body"])
+                result.append(record)
             return result
+
+    def _get_call(self, conn: sqlite3.Connection, session_id: str, item_id: int) -> StoredItem:
+        row = conn.execute(
+            "SELECT id, response_id, item_json, created_at FROM messages WHERE session_id = ? AND id = ?",
+            (session_id, item_id),
+        ).fetchone()
+        if row is None:
+            raise SessionStoreError("当前会话中没有这条工具调用记录")
+        call = self._decode_item(session_id, row)
+        if call.item.get("type") != "function_call" or call.response_id is None:
+            raise SessionStoreError("指定的记录不是模型发出的工具调用")
+        return call
+
+    def load_remaining_calls(self, session_id: str, item_id: int) -> list[StoredItem]:
+        """从指定调用开始，按原顺序读取同一次回复中的工具调用。"""
+        with self._connect() as conn:
+            first = self._get_call(conn, session_id, item_id)
+            rows = conn.execute(
+                """SELECT id, response_id, item_json, created_at FROM messages
+                WHERE session_id = ? AND response_id = ? AND id > ? ORDER BY id""",
+                (session_id, first.response_id, item_id),
+            )
+            calls = [first]
+            for row in rows:
+                record = self._decode_item(session_id, row)
+                if record.item.get("type") == "function_call":
+                    calls.append(record)
+            return calls
 
     def read_tool_output(
         self, session_id: str, item_id: int, *, offset: int = 0, limit: int = TOOL_PREVIEW_CHARS,
@@ -374,30 +400,71 @@ class SessionStore:
                 raise ValueError("Record is not a tool output")
             return item["output"][offset:offset + limit]
 
-    def update_state(
-        self, session_id: str, *, status: SessionStatus | None = None,
-        token_usage_delta: int = 0, pending_toolcalls: list[dict[str, Any]] | None = None,
-    ) -> Session:
-        """原子更新执行状态、累计用量和待审批调用；空列表表示清空待审批。"""
-        self._check_integer(token_usage_delta, minimum=0)
-        if status is not None:
-            status = SessionStatus(status)
-        pending_json = None
-        if pending_toolcalls is not None:
-            if not isinstance(pending_toolcalls, list) or any(
-                not isinstance(item, dict) for item in pending_toolcalls
-            ):
-                raise ValueError("pending_toolcalls must be a list of objects")
-            pending_json = _dump(pending_toolcalls)
+    @staticmethod
+    def _set_turn_status(
+        conn: sqlite3.Connection, session_id: str, status: SessionStatus, pending: PendingTurn | None = None,
+    ) -> None:
+        pending_json = _PENDING_TURN.dump_json(pending).decode() if pending is not None else None
+        conn.execute(
+            "UPDATE sessions SET status = ?, pending_turn = ?, updated_at = ? WHERE id = ?",
+            (status, pending_json, _now(), session_id),
+        )
+
+    def start_turn(self, session_id: str, question: str) -> int:
+        """开始本轮并保存问题，返回这条用户消息的记录 ID。"""
+        if not question.strip():
+            raise ValueError("问题不能为空")
         with self._connect(write=True) as conn:
-            self._get_row(conn, session_id)
-            conn.execute(
-                """UPDATE sessions SET status = COALESCE(?, status),
-                token_usage = token_usage + ?,
-                pending_toolcalls = COALESCE(?, pending_toolcalls), updated_at = ? WHERE id = ?""",
-                (status, token_usage_delta, pending_json, _now(), session_id),
+            status = self._get_row(conn, session_id)["status"]
+            if status in (SessionStatus.RUNNING, SessionStatus.WAITING_APPROVAL):
+                raise SessionStoreError("当前会话已有未结束的任务")
+            self._set_turn_status(conn, session_id, SessionStatus.RUNNING)
+            item = {"role": "user", "content": question}
+            return self._insert_item(conn, session_id, item, None, _now())
+
+    def pause_turn(self, session_id: str, pending: PendingTurn) -> None:
+        """在执行待批调用前保存进度。"""
+        with self._connect(write=True) as conn:
+            if self._get_row(conn, session_id)["status"] != SessionStatus.RUNNING:
+                raise SessionStoreError("当前会话没有正在运行的任务")
+            self._get_call(conn, session_id, pending.pending_call_item_id)
+            self._set_turn_status(conn, session_id, SessionStatus.WAITING_APPROVAL, pending)
+
+    def resume_turn(self, session_id: str, call_id: str) -> PendingTurn:
+        """核对用户指定的调用，恢复运行并将待批进度交给编排器。"""
+        with self._connect(write=True) as conn:
+            session = self._decode_session(self._get_row(conn, session_id))
+            pending = session.pending_turn
+            if session.status != SessionStatus.WAITING_APPROVAL or pending is None:
+                raise SessionStoreError("当前会话没有待批调用")
+            call = self._get_call(conn, session_id, pending.pending_call_item_id)
+            if call.item["call_id"] != call_id:
+                raise SessionStoreError("调用 ID 与当前待批调用不符")
+            self._set_turn_status(conn, session_id, SessionStatus.RUNNING)
+            return pending
+
+    def finish_turn(self, session_id: str, status: SessionStatus) -> None:
+        """结束正在运行的任务，也可以取消等待审批的任务。"""
+        if status not in (SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.CANCELLED):
+            raise ValueError("任务结束状态无效")
+        with self._connect(write=True) as conn:
+            current = self._get_row(conn, session_id)["status"]
+            if current == SessionStatus.WAITING_APPROVAL:
+                if status != SessionStatus.CANCELLED:
+                    raise SessionStoreError("等待审批的任务只能恢复或取消")
+            elif current != SessionStatus.RUNNING:
+                raise SessionStoreError("当前会话没有正在运行的任务")
+            self._set_turn_status(conn, session_id, status)
+
+    def add_token_usage(self, session_id: str, tokens: int) -> None:
+        self._check_integer(tokens, minimum=0)
+        with self._connect(write=True) as conn:
+            cursor = conn.execute(
+                "UPDATE sessions SET token_usage = token_usage + ?, updated_at = ? WHERE id = ?",
+                (tokens, _now(), session_id),
             )
-            return self._decode_session(self._get_row(conn, session_id))
+            if not cursor.rowcount:
+                raise SessionNotFoundError(f"Session does not exist: {session_id}")
 
     def save_summary(
         self, session_id: str, summary: str, start_id: int, end_id: int

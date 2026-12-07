@@ -1,7 +1,7 @@
 """准备本轮共用的内容，并在每次请求前接上最新的会话历史。"""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from pathlib import Path
 from stat import S_ISREG
@@ -17,6 +17,7 @@ from swe_agent.tools_new.spec import ToolSpec
 
 
 PROJECT_INSTRUCTION_LIMIT = 16_000
+EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 class ContextLimitError(ValueError):
@@ -94,11 +95,13 @@ class TurnContext:
     def __init__(
         self, session: Session, config: SessionConfig, paths: AppPaths,
         tools: Mapping[str, ToolSpec], store: SessionStore, turn_start_id: int,
+        *, on_event: EventCallback | None = None,
     ) -> None:
         self.session_id = session.session_id
         self.config = config
         self.paths = paths
         self.store = store
+        self.on_event = on_event
         self.prefix = [
             {"role": "system", "content": _system_prompt(config.system_prompt_path(paths))},
             {"role": "developer", "content": f"工作目录：{session.workspace_root}"},
@@ -180,9 +183,13 @@ class TurnContext:
         ]
         if _estimated_tokens(summary_input, []) > budget:
             raise ContextLimitError("一次摘要请求放不下已有摘要和选中的旧历史")
+        if self.on_event is not None:
+            await self.on_event({
+                "type": "summary_started", "session_id": self.session_id, "model": self.config.compress_model,
+            })
         reply = await request_model(self.config, self.paths, summary_input, summary=True)
         if reply.usage and reply.usage.get("total_tokens"):
-            self.store.update_state(self.session_id, token_usage_delta=reply.usage["total_tokens"])
+            self.store.add_token_usage(self.session_id, reply.usage["total_tokens"])
         if reply.status != "completed":
             reason = reply.incomplete_reason or (reply.error or {}).get("message") or reply.status
             raise ContextLimitError(f"摘要未完成：{reason}")

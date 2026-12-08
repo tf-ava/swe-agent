@@ -1,14 +1,13 @@
 """用工作目录中的标志文件识别项目类型。"""
 
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .execution import execute_tool
 from .paths import is_path_link, resolve_workspace_path
-from .spec import ToolSpec, function_tool_schema
+from .spec import ToolEnvironment, ToolSpec, function_tool_schema
 
 
 PROJECT_MARKERS = {
@@ -26,10 +25,10 @@ class InspectProjectArgs(BaseModel):
     path: str | None = Field(description="要探查的目录路径。传 null 表示会话工作目录。")
 
 
-async def inspect_project(workspace_root: Path, path: str | None) -> dict[str, Any]:
+async def inspect_project(environment: ToolEnvironment, path: str | None) -> dict[str, Any]:
     path = "." if path is None else path
     try:
-        directory, relative_path = resolve_workspace_path(workspace_root, path)
+        directory, relative_path = resolve_workspace_path(environment.workspace_root, path)
         if not directory.is_dir():
             error = "not a directory" if directory.exists() else "directory not found"
             return {"success": False, "error": error, "path": path}

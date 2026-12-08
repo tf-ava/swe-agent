@@ -43,13 +43,23 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         items, schemas = await context.build_request()
         self.assertEqual(items, [
             {"role": "system", "content": "逐条回答。"},
-            {"role": "developer", "content": f"工作目录：{self.root}"},
+            {"role": "developer", "content": f"工作目录：{self.root}\n命令执行环境：宿主机"},
             user,
         ])
         self.assertEqual(schemas, [])
         with self.assertRaises(ValueError) as caught:
             TurnContext(self.session, config, self.paths, tools, self.store, start)
         self.assertIn(str(prompt), str(caught.exception))
+
+    async def test_sandbox_description_uses_turn_permissions(self):
+        config = apply_config_overrides(self.config, {
+            "sandbox_image": "dev:local", "sandbox_read_only": False, "sandbox_network": True,
+        })
+        start = self.store.append_item("demo", {"role": "user", "content": "开始"})
+        context = TurnContext(self.session, config, self.paths, {}, self.store, start)
+        items, _ = await context.build_request()
+        for text in (str(self.root), "dev:local", "/workspace", "可读写", "允许联网", "/bin/sh", "相对"):
+            self.assertIn(text, items[1]["content"])
 
     async def test_project_file_is_optional_and_read_to_character_limit(self):
         rules = self.root / "AGENTS.md"

@@ -50,6 +50,8 @@ async def show_progress(event: dict[str, Any]) -> None:
 
 def show_approval_details(workspace: Path, call: dict[str, str]) -> None:
     typer.echo(f"等待审批：{call['name']}\n工作目录：{workspace}", file=sys.stderr)
+    if "environment" in call:
+        typer.echo(call["environment"], file=sys.stderr)
     args = parse_json(call["arguments"])
     if (
         call["name"] == "write_file" and isinstance(args, dict) and args.keys() == {"path", "content"}

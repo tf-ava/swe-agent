@@ -65,7 +65,7 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 
 
 class SessionConfig(BaseModel):
-    """会话和本轮快照共用的配置。提示词文件和推理强度可以省略。"""
+    """会话和本轮快照共用的配置。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -79,6 +79,10 @@ class SessionConfig(BaseModel):
     max_steps: PositiveInteger
     auto_approve_level: Literal["none", "low", "medium", "high"]
     system_prompt_file: NonEmptyString | None = None
+    skill_dir: NonEmptyString | None = None
+    sandbox_image: NonEmptyString | None = None
+    sandbox_read_only: bool = True
+    sandbox_network: bool = False
     load_project_instructions: bool
     enabled_builtin_tools: tuple[NonEmptyString, ...]
 
@@ -103,6 +107,11 @@ class SessionConfig(BaseModel):
         if self.system_prompt_file is None:
             return None
         return paths.data_dir / Path(self.system_prompt_file).expanduser()
+
+    def skill_dir_path(self, paths: AppPaths) -> Path | None:
+        if self.skill_dir is None:
+            return None
+        return paths.data_dir / Path(self.skill_dir).expanduser()
 
     @field_validator("base_url")
     @classmethod

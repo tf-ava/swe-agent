@@ -169,11 +169,21 @@ def session_config(
     keep_recent_messages: Annotated[int | None, typer.Option(min=1, help="压缩时保留的近期消息数。")] = None,
     max_steps: Annotated[int | None, typer.Option(min=1, help="单次运行最大步数。")] = None,
     auto_approve_level: Annotated[str | None, typer.Option(
-        help="自动执行的最高风险等级（none、low、medium、high）。high 允许已启用的命令工具直接在宿主机执行。",
+        help="自动执行的最高风险等级（none、low、medium、high）。high 允许命令免审批执行。",
     )] = None,
     reasoning_effort: Annotated[str | None, typer.Option(help="主模型推理强度，default 恢复模型默认值。")] = None,
     system_prompt_file: Annotated[str | None, typer.Option(help="系统提示词文件路径。")] = None,
     builtin_prompt: Annotated[bool, typer.Option("--builtin-prompt", help="恢复内置系统提示词。")] = False,
+    skill_dir: Annotated[str | None, typer.Option(help="技能目录，相对路径从 config.toml 所在目录算起。")] = None,
+    no_skills: Annotated[bool, typer.Option("--no-skills", help="关闭技能。")] = False,
+    sandbox_image: Annotated[str | None, typer.Option(help="使用指定的本地 Linux 镜像启用命令沙箱。")] = None,
+    sandbox_read_only: Annotated[bool | None, typer.Option(
+        "--sandbox-read-only/--sandbox-writable", help="容器内的工作目录是否只读。",
+    )] = None,
+    sandbox_network: Annotated[bool | None, typer.Option(
+        "--sandbox-network/--no-sandbox-network", help="是否允许容器联网。",
+    )] = None,
+    no_sandbox: Annotated[bool, typer.Option("--no-sandbox", help="改在宿主机执行命令，重置挂载和网络权限。")] = False,
     load_project_instructions: Annotated[bool | None, typer.Option(
         "--project-instructions/--no-project-instructions", help="是否读取工作目录中的 AGENTS.md。",
     )] = None,
@@ -190,6 +200,10 @@ def session_config(
         "max_steps": max_steps,
         "auto_approve_level": auto_approve_level,
         "system_prompt_file": system_prompt_file,
+        "skill_dir": skill_dir,
+        "sandbox_image": sandbox_image,
+        "sandbox_read_only": sandbox_read_only,
+        "sandbox_network": sandbox_network,
         "reasoning_effort": reasoning_effort,
         "load_project_instructions": load_project_instructions,
     }
@@ -199,6 +213,14 @@ def session_config(
         if system_prompt_file is not None:
             raise typer.BadParameter("--builtin-prompt 与 --system-prompt-file 只能选一个")
         overrides["system_prompt_file"] = None
+    if no_skills:
+        if skill_dir is not None:
+            raise typer.BadParameter("--no-skills 与 --skill-dir 只能选一个")
+        overrides["skill_dir"] = None
+    if no_sandbox:
+        if any(value is not None for value in (sandbox_image, sandbox_read_only, sandbox_network)):
+            raise typer.BadParameter("--no-sandbox 不能与其他沙箱选项同时使用")
+        overrides.update(sandbox_image=None, sandbox_read_only=True, sandbox_network=False)
     if reasoning_effort == "default":
         overrides["reasoning_effort"] = None
     if builtin_tools is not None:

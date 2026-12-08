@@ -89,6 +89,40 @@ class ChatCommandTests(unittest.TestCase):
         self.assertIn("已拒绝写入", output)
         self.assertFalse((self.root / "note.txt").exists())
 
+    def test_approval_arriving_during_sandbox_cleanup(self):
+        self.store.update_config("demo", {"sandbox_image": "dev:local"})
+        call = {
+            "type": "function_call", "call_id": "cmd", "name": "run_command",
+            "arguments": json.dumps({"command": "pwd", "cwd": None, "timeout": None}),
+        }
+        self.model.side_effect = [ModelReply([call], "completed", None, None, None), answer("已拒绝")]
+        closing = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def close():
+            if not closing.is_set():
+                closing.set()
+                await asyncio.sleep(0.05)
+                raise RuntimeError("测试容器清理失败")
+            finished.set()
+
+        lines = iter(["运行命令", "/reject", "/exit"])
+
+        async def read(_):
+            line = next(lines)
+            if line == "/reject":
+                await asyncio.wait_for(closing.wait(), 3)
+            elif line == "/exit":
+                await asyncio.wait_for(finished.wait(), 3)
+            return line
+
+        with patch("swe_agent.orchestrator.DockerSandbox.close", side_effect=close), self.assertLogs() as logs:
+            output = self.chat(read)
+        self.assertIn("测试容器清理失败", logs.output[0])
+        self.assertIn("dev:local", output)
+        self.assertIn("已拒绝", output)
+        self.assertEqual(self.store.get_session("demo").status, SessionStatus.COMPLETED)
+
     def test_stop_then_start_another_turn(self):
         async def respond(*args, **kwargs):
             if self.model.await_count == 1:

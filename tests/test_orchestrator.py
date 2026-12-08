@@ -25,8 +25,8 @@ def message(text):
     return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
 
 
-def call(call_id, name, **arguments):
-    return {"type": "function_call", "call_id": call_id, "name": name, "arguments": json.dumps(arguments)}
+def call(call_id, tool_name, **arguments):
+    return {"type": "function_call", "call_id": call_id, "name": tool_name, "arguments": json.dumps(arguments)}
 
 
 def read(call_id, path):
@@ -97,6 +97,50 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history[7], final)
         self.assertEqual(self.model.await_args_list[1].args[2][-7:], history[:-1])
         self.assertEqual(self.store.get_session("demo").token_usage, 25)
+
+    async def test_skill_description_then_body_after_approval(self):
+        path = self.paths.data_dir / "skills" / "review" / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("---\nname: review\ndescription: 审阅代码\n---\n按严重程度排序", encoding="utf-8")
+        self.store.update_config("demo", {"skill_dir": "skills", "auto_approve_level": "none"})
+        self.model.side_effect = [
+            reply(call("s", "load_skill", name="review")), reply(message("审阅完成")),
+        ]
+
+        waiting = await run_turn(self.paths, "demo", "检查改动")
+        self.assertEqual(waiting.status, SessionStatus.WAITING_APPROVAL)
+        request = self.model.await_args
+        tools = {tool["name"]: tool for tool in request.kwargs["tools"]}
+        self.assertIn("read_file", tools)
+        self.assertIn("review", tools["load_skill"]["description"])
+        self.assertIn("审阅代码", tools["load_skill"]["description"])
+        self.assertNotIn("按严重程度排序", str((request.args[2], tools)))
+
+        self.store.update_config("demo", {"skill_dir": None})
+        result = await resume_turn(self.paths, "demo", "s", approved=True)
+        self.assertEqual(result.status, SessionStatus.COMPLETED)
+        output = self.model.await_args.args[2][-1]
+        self.assertEqual(output, self.store.load_items("demo")[-2].item)
+        self.assertEqual(output["call_id"], "s")
+        self.assertEqual(json.loads(output["output"]), {
+            "success": True, "path": str(path), "content": "按严重程度排序",
+        })
+
+    async def test_skill_discovery_failure_on_resume_closes_pending_calls(self):
+        root = self.paths.data_dir / "skills"
+        root.mkdir()
+        self.store.update_config("demo", {"skill_dir": "skills", "auto_approve_level": "none"})
+        self.model.return_value = reply(read("a", "a.txt"), read("b", "b.txt"))
+        waiting = await run_turn(self.paths, "demo", "读取文件")
+        self.assertEqual(waiting.status, SessionStatus.WAITING_APPROVAL)
+
+        root.rmdir()
+        result = await resume_turn(self.paths, "demo", "a", approved=True)
+        self.assertEqual(result.status, SessionStatus.FAILED)
+        outputs = [record.item for record in self.store.load_items("demo")[-2:]]
+        self.assertEqual([item["call_id"] for item in outputs], ["a", "b"])
+        for item in outputs:
+            self.assertFalse(json.loads(item["output"])["success"])
 
     async def test_only_advertised_tools_can_run(self):
         self.store.update_config("demo", {"enabled_builtin_tools": ["read_file"], "auto_approve_level": "high"})

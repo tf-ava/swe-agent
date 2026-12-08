@@ -124,8 +124,12 @@ class TurnContext:
             raise ValueError("本轮起点必须是当前会话中尚未总结的用户消息")
         self.summary_start_id = current.summary_start_id or self.history[0].item_id
 
+    @property
+    def last_item_id(self) -> int:
+        return self.history[-1].item_id
+
     def _read_new_items(self) -> None:
-        new_items = _history_after(self.store, self.session_id, self.history[-1].item_id)
+        new_items = _history_after(self.store, self.session_id, self.last_item_id)
         self.history.extend(new_items)
 
     async def build_request(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

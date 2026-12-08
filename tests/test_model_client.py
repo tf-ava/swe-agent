@@ -19,6 +19,8 @@ from swe_agent.prompt_new import SYSTEM_PROMPT
 from swe_agent.session_store import SessionStore
 from swe_agent.tools_new.catalog import select_builtin_tools
 from swe_agent.tools_new.file_tools import READ_FILE
+from swe_agent.tools_new.process import run_process
+from swe_agent.tools_new.spec import ToolEnvironment
 
 
 def response(output, *, status="completed", **fields):
@@ -92,7 +94,8 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.output, [reasoning, call])
         store.append_response("weather", first.output)
         requested = first.output[1]
-        tool_result = await catalog[requested["name"]].execute(self.workspace, requested["call_id"], requested["arguments"])
+        environment = ToolEnvironment(self.workspace, run_process)
+        tool_result = await catalog[requested["name"]].execute(environment, requested["call_id"], requested["arguments"])
         self.assertEqual(tool_result["call_id"], "call_weather")
         self.assertEqual(json.loads(tool_result["output"])["content"], "今天晴。")
         store.append_item("weather", tool_result)
@@ -102,7 +105,7 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
         second = await ask()
         prefix = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "developer", "content": f"工作目录：{session.workspace_root}"},
+            {"role": "developer", "content": f"工作目录：{session.workspace_root}\n命令执行环境：宿主机"},
             {"role": "user", "content": f"项目指令（{rules.resolve()}）\n用中文回答。"},
         ]
         self.assertEqual(requests[0], {

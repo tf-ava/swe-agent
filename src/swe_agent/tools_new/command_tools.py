@@ -1,21 +1,19 @@
 """在会话工作目录中执行项目命令。"""
 
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .execution import execute_tool
 from .paths import resolve_workspace_path
-from .process import run_process
-from .spec import ToolSpec, function_tool_schema
+from .spec import ToolEnvironment, ToolSpec, function_tool_schema
 
 
 class RunCommandArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    command: str = Field(description="交给本机默认 shell 执行的命令。")
+    command: str = Field(description="交给当前执行环境的 shell 运行的命令。")
     cwd: str | None = Field(description="工作目录内启动命令的位置。传 null 表示会话工作目录。")
     timeout: int | None = Field(description="超时秒数。传 null 时使用 120 秒。")
 
@@ -35,15 +33,15 @@ class RunCommandArgs(BaseModel):
 
 
 async def run_command(
-    workspace_root: Path, command: str, cwd: str | None, timeout: int | None
+    environment: ToolEnvironment, command: str, cwd: str | None, timeout: int | None
 ) -> dict[str, Any]:
     cwd = "." if cwd is None else cwd
     try:
-        directory, relative_path = resolve_workspace_path(workspace_root, cwd)
+        directory, relative_path = resolve_workspace_path(environment.workspace_root, cwd)
         if not directory.is_dir():
             return {"success": False, "error": "cwd is not a directory", "cwd": cwd}
 
-        result = await run_process(command, cwd=directory, timeout=120 if timeout is None else timeout)
+        result = await environment.run_process(command, cwd=directory, timeout=120 if timeout is None else timeout)
     except TimeoutError:
         return {"success": False, "error": "command timed out", "cwd": cwd}
     except (OSError, ValueError, RuntimeError) as exc:

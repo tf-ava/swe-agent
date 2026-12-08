@@ -12,10 +12,17 @@ context_token_limit = 120000
 keep_recent_messages = 12
 max_steps = 15
 # 自动执行的最高风险等级。none 表示每次都要审批，可选 low、medium、high。
-# 当前没有命令沙箱。选 high 时，已启用的 run_command 可以直接在宿主机执行命令。
+# 选 high 时，run_command 可以免审批执行。关闭沙箱时命令在宿主机运行。
 auto_approve_level = "low"
+# 指定本地 Linux 镜像后启用命令沙箱。整个工作目录挂载到 /workspace，
+# 只读时命令仍可读取其中的 .env 等文件。文件读写工具始终在宿主机运行。
+# sandbox_image = "swe-agent-sandbox:dev"
+sandbox_read_only = true
+sandbox_network = false
 # 省略时使用内置提示词，相对路径从本配置文件所在目录算起。
 # system_prompt_file = "prompts/system.md"
+# 省略时关闭技能。相对路径从本配置文件所在目录算起，每个技能放在一个子目录中。
+# skill_dir = "skills"
 load_project_instructions = true
 enabled_builtin_tools = [
     "read_file", "write_file", "list_dir", "patch_check", "delete_file",

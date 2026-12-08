@@ -14,8 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .execution import execute_tool
 from .paths import SENSITIVE_FILES, is_path_link, is_protected_path, resolve_workspace_path
-from .process import run_process
-from .spec import ToolSpec, function_tool_schema
+from .spec import ToolEnvironment, ToolSpec, function_tool_schema
 
 
 IGNORED_DIRS = {
@@ -53,10 +52,10 @@ class ReadFileArgs(BaseModel):
 
 
 async def read_file(
-    workspace_root: Path, path: str, start_line: int | None, end_line: int | None
+    environment: ToolEnvironment, path: str, start_line: int | None, end_line: int | None
 ) -> dict[str, Any]:
     try:
-        file_path, relative_path = resolve_workspace_path(workspace_root, path)
+        file_path, relative_path = resolve_workspace_path(environment.workspace_root, path)
         if not file_path.is_file():
             error = "not a file" if file_path.exists() else "file not found"
             return {"success": False, "error": error, "path": path}
@@ -106,9 +105,9 @@ class WriteFileArgs(BaseModel):
         return path
 
 
-async def write_file(workspace_root: Path, path: str, content: str) -> dict[str, Any]:
+async def write_file(environment: ToolEnvironment, path: str, content: str) -> dict[str, Any]:
     try:
-        file_path, relative_path = resolve_workspace_path(workspace_root, path)
+        file_path, relative_path = resolve_workspace_path(environment.workspace_root, path)
         try:
             existing_mode = file_path.stat().st_mode
         except FileNotFoundError:
@@ -159,10 +158,10 @@ class ListDirArgs(BaseModel):
     recursive: bool | None = Field(description="是否递归列出子目录。传 null 时只列出一层。")
 
 
-async def list_dir(workspace_root: Path, path: str | None, recursive: bool | None) -> dict[str, Any]:
+async def list_dir(environment: ToolEnvironment, path: str | None, recursive: bool | None) -> dict[str, Any]:
     path = "." if path is None else path
     try:
-        directory, relative_path = resolve_workspace_path(workspace_root, path)
+        directory, relative_path = resolve_workspace_path(environment.workspace_root, path)
         if not directory.is_dir():
             error = "not a directory" if directory.exists() else "directory not found"
             return {"success": False, "error": error, "path": path}
@@ -213,10 +212,10 @@ class PatchCheckArgs(WriteFileArgs):
 
 
 async def patch_check(
-    workspace_root: Path, path: str, content: str, context_lines: int | None
+    environment: ToolEnvironment, path: str, content: str, context_lines: int | None
 ) -> dict[str, Any]:
     try:
-        file_path, relative_path = resolve_workspace_path(workspace_root, path)
+        file_path, relative_path = resolve_workspace_path(environment.workspace_root, path)
         exists = file_path.exists()
         old_content = ""
         if exists:
@@ -262,10 +261,10 @@ class DeleteFileArgs(BaseModel):
     path: str = Field(description="工作目录内要删除的单个普通文件的路径。")
 
 
-async def delete_file(workspace_root: Path, path: str) -> dict[str, Any]:
+async def delete_file(environment: ToolEnvironment, path: str) -> dict[str, Any]:
     try:
-        file_path, relative_path = resolve_workspace_path(workspace_root, path)
-        if is_path_link(workspace_root / path):
+        file_path, relative_path = resolve_workspace_path(environment.workspace_root, path)
+        if is_path_link(environment.workspace_root / path):
             return {"success": False, "error": "path is a link", "path": path}
         if not file_path.is_file():
             error = "not a file" if file_path.exists() else "file not found"
@@ -312,12 +311,12 @@ class SearchTextArgs(BaseModel):
 
 
 async def search_text(
-    workspace_root: Path, query: str, path: str | None, max_results: int | None
+    environment: ToolEnvironment, query: str, path: str | None, max_results: int | None
 ) -> dict[str, Any]:
     path = "." if path is None else path
     max_results = 20 if max_results is None else max_results
     try:
-        target, relative_path = resolve_workspace_path(workspace_root, path)
+        target, relative_path = resolve_workspace_path(environment.workspace_root, path)
         if not target.is_dir() and not target.is_file():
             return {"success": False, "error": "not a file or directory", "path": path}
 
@@ -328,7 +327,7 @@ async def search_text(
             command.extend(("--iglob", f"!{name}"))
         command.extend(("-e", query, "--", relative_path.as_posix()))
 
-        result = await run_process(command, cwd=workspace_root, timeout=30)
+        result = await environment.run_process(command, cwd=environment.workspace_root, timeout=30)
         if result.returncode not in (0, 1):
             error = result.stderr.strip() or f"rg exited with code {result.returncode}"
             return {"success": False, "error": error, "path": path}
@@ -346,7 +345,7 @@ async def search_text(
             if match_path is None or content is None:
                 continue
             try:
-                _, relative_match = resolve_workspace_path(workspace_root, match_path)
+                _, relative_match = resolve_workspace_path(environment.workspace_root, match_path)
             except ValueError:
                 continue
 

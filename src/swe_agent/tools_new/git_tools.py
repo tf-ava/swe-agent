@@ -1,15 +1,13 @@
 """在工作目录中的 Git 仓库执行查询。"""
 
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .execution import execute_tool
 from .paths import resolve_workspace_path
-from .process import run_process
-from .spec import ToolSpec, function_tool_schema
+from .spec import ToolEnvironment, ToolSpec, function_tool_schema
 
 
 class GitPathArgs(BaseModel):
@@ -19,15 +17,15 @@ class GitPathArgs(BaseModel):
 
 
 async def _run_git(
-    workspace_root: Path, path: str | None, arguments: tuple[str, ...], output_key: str
+    environment: ToolEnvironment, path: str | None, arguments: tuple[str, ...], output_key: str
 ) -> dict[str, Any]:
     path = "." if path is None else path
     try:
-        directory, relative_path = resolve_workspace_path(workspace_root, path)
+        directory, relative_path = resolve_workspace_path(environment.workspace_root, path)
         if not directory.is_dir():
             return {"success": False, "error": "not a directory", "path": path}
 
-        result = await run_process(
+        result = await environment.run_process(
             (
                 "git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
                 "--git-dir=.git", "--work-tree=.", *arguments,
@@ -49,12 +47,12 @@ async def _run_git(
     }
 
 
-async def git_status(workspace_root: Path, path: str | None) -> dict[str, Any]:
-    return await _run_git(workspace_root, path, ("status", "--short"), "status")
+async def git_status(environment: ToolEnvironment, path: str | None) -> dict[str, Any]:
+    return await _run_git(environment, path, ("status", "--short"), "status")
 
 
-async def git_diff(workspace_root: Path, path: str | None) -> dict[str, Any]:
-    return await _run_git(workspace_root, path, ("diff", "--no-ext-diff", "--no-textconv"), "diff")
+async def git_diff(environment: ToolEnvironment, path: str | None) -> dict[str, Any]:
+    return await _run_git(environment, path, ("diff", "--no-ext-diff", "--no-textconv"), "diff")
 
 
 GIT_STATUS = ToolSpec(

@@ -10,6 +10,7 @@ from typing import Any
 from swe_agent.config import AppPaths, SessionConfig
 from swe_agent.model_client import request_model
 from swe_agent.prompt_new import SUMMARY_PROMPT, SYSTEM_PROMPT
+from swe_agent.sandbox import CONTAINER_WORKSPACE
 from swe_agent.session import Session, StoredItem
 from swe_agent.session_store import TOOL_PREVIEW_CHARS, SessionStore
 from swe_agent.tools_new.paths import resolve_workspace_path
@@ -59,6 +60,29 @@ def _summary_item(summary: str) -> dict[str, str]:
     return {"role": "assistant", "content": f"之前的对话摘要：\n{summary}"}
 
 
+def command_environment(config: SessionConfig) -> str:
+    """模型和审批提示共用本轮的命令执行环境说明。"""
+    if config.sandbox_image is None:
+        return "命令执行环境：宿主机"
+    access = "只读" if config.sandbox_read_only else "可读写"
+    network = "允许" if config.sandbox_network else "禁止"
+    return (
+        f"命令执行环境：Linux Docker 容器（{config.sandbox_image}）\n"
+        f"工作目录挂载到 {CONTAINER_WORKSPACE}（{access}），{network}联网。"
+    )
+
+
+def _environment_description(root: Path, config: SessionConfig) -> str:
+    text = f"工作目录：{root}\n{command_environment(config)}"
+    if config.sandbox_image is not None:
+        text += (
+            "\nrun_command 使用 /bin/sh。git_status、git_diff 和 search_text 也在容器内执行。"
+            "\n文件读写工具在宿主机上执行。调用工具时优先使用相对于工作目录的路径。"
+            "\n任务暂停或命令超时后，容器内的临时文件会丢失。"
+        )
+    return text
+
+
 def _project_instructions(root: Path) -> str | None:
     path, _ = resolve_workspace_path(root, "AGENTS.md")
     try:
@@ -104,7 +128,7 @@ class TurnContext:
         self.on_event = on_event
         self.prefix = [
             {"role": "system", "content": _system_prompt(config.system_prompt_path(paths))},
-            {"role": "developer", "content": f"工作目录：{session.workspace_root}"},
+            {"role": "developer", "content": _environment_description(session.workspace_root, config)},
         ]
         if config.load_project_instructions:
             instructions = _project_instructions(session.workspace_root)

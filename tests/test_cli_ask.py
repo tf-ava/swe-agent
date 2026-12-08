@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import signal
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,8 +103,37 @@ class AskCommandTests(unittest.TestCase):
         self.model.return_value = reply(call("call 1", "run_command", command="echo hello", cwd="src", timeout=42))
         result = self.invoke("--session", "my demo", "运行命令")
         self.assertEqual(result.exit_code, 3, result.output)
-        for text in ("echo hello", "src", "42", "swe-agent ask --session 'my demo' --approve 'call 1'"):
+        for text in ("命令执行环境：宿主机", "echo hello", "src", "42", "swe-agent ask --session 'my demo' --approve 'call 1'"):
             self.assertIn(text, result.stderr)
+
+    @unittest.skipUnless(os.environ.get("SWE_AGENT_TEST_IMAGE"), "需要指定本地测试镜像 SWE_AGENT_TEST_IMAGE")
+    def test_sandbox_approval_uses_saved_config_and_releases_each_container(self):
+        image = os.environ["SWE_AGENT_TEST_IMAGE"]
+        self.store.update_config("demo", {"sandbox_image": image})
+        self.model.side_effect = [
+            reply(*(call(i, "run_command", command="pwd && hostname", cwd=None, timeout=10) for i in ("a", "b"))),
+            reply(message("完成")),
+        ]
+        waiting = self.invoke("--session", "demo", "检查环境")
+        self.assertEqual(waiting.exit_code, 3, waiting.output)
+        self.store.update_config("demo", {"sandbox_image": None})
+        again = self.invoke("--session", "demo", "查看待批命令")
+        for text in (image, "只读", "禁止联网"):
+            self.assertIn(text, waiting.stderr)
+            self.assertIn(text, again.stderr)
+
+        for call_id, code in (("a", 3), ("b", 0)):
+            result = self.invoke("--session", "demo", "--approve", call_id)
+            self.assertEqual(result.exit_code, code, result.output)
+            outputs = [r.item for r in self.store.load_items("demo") if r.item.get("type") == "function_call_output"]
+            output = json.loads(outputs[-1]["output"])
+            self.assertTrue(output["success"], output)
+            directory, container = output["stdout"].splitlines()
+            self.assertEqual(directory, "/workspace")
+            remaining = subprocess.check_output(
+                ["docker", "ps", "-aq", "--filter", f"id={container}"], text=True, timeout=10,
+            )
+            self.assertEqual(remaining.strip(), "")
 
     def test_invalid_arguments_do_not_start_a_turn(self):
         for args in (

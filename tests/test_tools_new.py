@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from swe_agent.tools_new.catalog import BUILTIN_TOOLS
+from swe_agent.tools_new.process import run_process
+from swe_agent.tools_new.spec import ToolEnvironment
 
 
 class FileToolTests(unittest.IsolatedAsyncioTestCase):
@@ -16,6 +18,7 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         self.temp_root = Path(temp_dir.name)
         self.workspace_root = self.temp_root / "工作目录"
         self.workspace_root.mkdir()
+        self.environment = ToolEnvironment(self.workspace_root, run_process)
         self.path = "示例.txt"
         self.content = "第一行\n第二行\n第三行\n"
         (self.workspace_root / self.path).write_text(self.content, encoding="utf-8")
@@ -29,7 +32,7 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
             "arguments": arguments,
         }
         spec = BUILTIN_TOOLS[call["name"]]
-        item = await spec.execute(self.workspace_root, call["call_id"], call["arguments"])
+        item = await spec.execute(self.environment, call["call_id"], call["arguments"])
 
         self.assertEqual(set(item), {"type", "call_id", "output"})
         self.assertEqual(item["type"], "function_call_output")

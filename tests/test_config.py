@@ -74,6 +74,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.session_defaults.max_steps, 15)
         self.assertEqual(config.session_defaults.auto_approve_level, "low")
         self.assertIsNone(config.session_defaults.system_prompt_path(self.paths))
+        self.assertIsNone(config.session_defaults.skill_dir_path(self.paths))
         self.assertIsNone(config.session_defaults.reasoning_effort)
         self.assertTrue(config.session_defaults.load_project_instructions)
         self.assertCountEqual(config.session_defaults.enabled_builtin_tools, BUILTIN_TOOLS)
@@ -152,6 +153,15 @@ class ConfigTests(unittest.TestCase):
         path = self.root / "custom.md"
         absolute = apply_config_overrides(defaults, {"system_prompt_file": str(path)})
         self.assertEqual(absolute.system_prompt_path(self.paths), path)
+
+    def test_skill_paths_use_config_directory(self):
+        self.write_config()
+        defaults = load_app_config(self.paths).session_defaults
+        relative = apply_config_overrides(defaults, {"skill_dir": "skills"})
+        self.assertEqual(relative.skill_dir_path(self.paths), self.paths.data_dir / "skills")
+        path = self.root / "shared"
+        absolute = apply_config_overrides(defaults, {"skill_dir": str(path)})
+        self.assertEqual(absolute.skill_dir_path(self.paths), path)
 
     def test_saved_configuration_validates_without_global_defaults(self):
         self.write_config()

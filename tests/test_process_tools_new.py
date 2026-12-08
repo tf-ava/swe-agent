@@ -10,8 +10,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from swe_agent.tools_new.catalog import BUILTIN_TOOLS
+from swe_agent.tools_new.process import run_process
+from swe_agent.tools_new.spec import ToolEnvironment
 
 
 class ProcessToolTests(unittest.IsolatedAsyncioTestCase):
@@ -21,10 +24,11 @@ class ProcessToolTests(unittest.IsolatedAsyncioTestCase):
         self.temp_root = Path(temporary.name)
         self.workspace = self.temp_root / "工作 目录"
         self.workspace.mkdir()
+        self.environment = ToolEnvironment(self.workspace, run_process)
 
     async def execute_call(self, name, arguments):
         call_id = "call_process"
-        item = await BUILTIN_TOOLS[name].execute(self.workspace, call_id, json.dumps(arguments))
+        item = await BUILTIN_TOOLS[name].execute(self.environment, call_id, json.dumps(arguments))
         self.assertEqual(set(item), {"type", "call_id", "output"})
         self.assertEqual(item["type"], "function_call_output")
         self.assertEqual(item["call_id"], call_id)
@@ -56,6 +60,21 @@ class ProcessToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertCountEqual(schema["parameters"]["required"], required)
                 self.assertIs(schema["parameters"]["additionalProperties"], False)
                 self.assertEqual((spec.effect, spec.risk_level), (effect, risk_level))
+
+    async def test_process_tools_use_environment_runner(self):
+        cases = {
+            "run_command": {"command": "echo ok", "cwd": None, "timeout": None},
+            "git_status": {"path": None},
+            "git_diff": {"path": None},
+            "search_text": {"query": "example", "path": None, "max_results": None},
+        }
+        for name, arguments in cases.items():
+            with self.subTest(name=name):
+                runner = AsyncMock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+                self.environment = ToolEnvironment(self.workspace, runner)
+                result = await self.execute_call(name, arguments)
+                runner.assert_awaited_once()
+                self.assertTrue(result["success"], result)
 
     @unittest.skipUnless(shutil.which("rg"), "本机未安装 rg")
     async def test_search_text_handles_absolute_paths_spaces_and_chinese(self):

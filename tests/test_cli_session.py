@@ -83,6 +83,8 @@ class SessionCommandTests(unittest.TestCase):
             "--context-token-limit", "10000", "--keep-recent-messages", "6", "--max-steps", "3",
             "--auto-approve-level", "medium",
             "--reasoning-effort", "high", "--system-prompt-file", "prompts/system.md",
+            "--skill-dir", "skills",
+            "--sandbox-image", "dev:local", "--sandbox-writable", "--sandbox-network",
             "--no-project-instructions", "--builtin-tools", "read_file,list_dir",
         )
         self.assertEqual(result.exit_code, 0, result.output)
@@ -93,6 +95,8 @@ class SessionCommandTests(unittest.TestCase):
             "context_token_limit": 10000, "keep_recent_messages": 6, "max_steps": 3,
             "auto_approve_level": "medium",
             "reasoning_effort": "high", "system_prompt_file": "prompts/system.md",
+            "skill_dir": "skills",
+            "sandbox_image": "dev:local", "sandbox_read_only": False, "sandbox_network": True,
             "load_project_instructions": False, "enabled_builtin_tools": ("read_file", "list_dir"),
         })
         self.assertEqual(updated.workspace_root, original.workspace_root)
@@ -101,11 +105,15 @@ class SessionCommandTests(unittest.TestCase):
         self.assertEqual(self.paths.config_file.read_bytes(), global_config)
 
         result = self.invoke("config", "demo", "--builtin-prompt", "--reasoning-effort", "default",
-                             "--project-instructions", "--builtin-tools", "none")
+                             "--project-instructions", "--builtin-tools", "none", "--no-skills", "--no-sandbox")
         self.assertEqual(result.exit_code, 0, result.output)
         restored = self.store.get_session("demo").config
         self.assertIsNone(restored.reasoning_effort)
         self.assertIsNone(restored.system_prompt_file)
+        self.assertIsNone(restored.skill_dir)
+        self.assertIsNone(restored.sandbox_image)
+        self.assertTrue(restored.sandbox_read_only)
+        self.assertFalse(restored.sandbox_network)
         self.assertTrue(restored.load_project_instructions)
         self.assertEqual(restored.enabled_builtin_tools, ())
 
@@ -126,6 +134,8 @@ class SessionCommandTests(unittest.TestCase):
             ("--api-key-env", "invalid variable"),
             ("--unknown-option", "value"),
             ("--builtin-prompt", "--system-prompt-file", "a.md"),
+            ("--no-skills", "--skill-dir", "skills"),
+            ("--no-sandbox", "--sandbox-image", "dev:local"),
             ("--reasoning-effort", "invalid"),
         ):
             with self.subTest(arguments=arguments):

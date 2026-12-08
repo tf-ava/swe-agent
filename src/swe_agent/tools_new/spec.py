@@ -1,17 +1,30 @@
-"""内置工具的规格和 Responses API 函数定义。"""
+"""工具执行环境、工具规格和 Responses API 函数定义。"""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from subprocess import CompletedProcess
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
+
+
+class RunProcess(Protocol):
+    async def __call__(
+        self, command: str | Sequence[str], *, cwd: Path, timeout: int
+    ) -> CompletedProcess[str]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ToolEnvironment:
+    workspace_root: Path
+    run_process: RunProcess
 
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
     schema: dict[str, Any]
-    execute: Callable[[Path, str, str], Awaitable[dict[str, str]]]
+    execute: Callable[[ToolEnvironment, str, str], Awaitable[dict[str, str]]]
     effect: Literal["read", "write", "command"]
     risk_level: Literal["low", "medium", "high"]
 

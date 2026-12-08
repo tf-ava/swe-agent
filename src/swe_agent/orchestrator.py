@@ -2,18 +2,22 @@
 
 import asyncio
 import json
+import logging
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
 from swe_agent.config import AppPaths, ReasoningEffort, SessionConfig, build_turn_config
-from swe_agent.context import EventCallback, TurnContext
+from swe_agent.context import EventCallback, TurnContext, command_environment
 from swe_agent.model_client import request_model
+from swe_agent.sandbox import DockerSandbox
 from swe_agent.session import PendingTurn, Session, SessionStatus
 from swe_agent.session_store import SessionStore, SessionStoreError
+from swe_agent.skills import build_skill_tool
 from swe_agent.tools_new.catalog import select_builtin_tools
 from swe_agent.tools_new.execution import format_tool_output
-from swe_agent.tools_new.spec import ToolSpec
+from swe_agent.tools_new.process import run_process
+from swe_agent.tools_new.spec import ToolEnvironment, ToolSpec
 
 
 _RISK = {"none": 0, "low": 1, "medium": 2, "high": 3}
@@ -27,8 +31,10 @@ class TurnResult:
     pending_call: dict[str, str] | None = None
 
 
-def _waiting(call: dict[str, Any]) -> TurnResult:
+def _waiting(call: dict[str, Any], config: SessionConfig) -> TurnResult:
     pending = {key: call[key] for key in ("call_id", "name", "arguments")}
+    if call["name"] == "run_command":
+        pending["environment"] = command_environment(config)
     return TurnResult(SessionStatus.WAITING_APPROVAL, "等待审批", pending)
 
 
@@ -37,7 +43,7 @@ def get_pending_approval(store: SessionStore, session: Session) -> TurnResult | 
     if session.pending_turn is None:
         return None
     calls = store.load_remaining_calls(session.session_id, session.pending_turn.pending_call_item_id)
-    return _waiting(calls[0].item)
+    return _waiting(calls[0].item, session.pending_turn.config)
 
 
 def cancel_pending_turn(paths: AppPaths, session_id: str, call_id: str) -> None:
@@ -106,22 +112,39 @@ async def _run_loop(
     session_id = session.session_id
     # 结果写入历史后就移除对应调用。取消时只需处理还没有结果的调用。
     calls: deque[ToolCall] = deque()
+    sandbox = None
     try:
-        tools = select_builtin_tools(config.enabled_builtin_tools)
-        context = None
+        # 先恢复调用队列。即使发现技能失败，也能为每个未完成的调用记录结果。
         if pending_call_item_id is not None:
             remaining = store.load_remaining_calls(session_id, pending_call_item_id)
             calls.extend((record.item_id, record.item) for record in remaining)
+            if approved is False:
+                _fail_current(store, session_id, calls, "用户已拒绝")
+                _skip_remaining(store, session_id, calls, "同批调用被拒绝")
 
+        if config.sandbox_image is not None:
+            sandbox = DockerSandbox(
+                session.workspace_root, config.sandbox_image,
+                read_only=config.sandbox_read_only, network=config.sandbox_network,
+            )
+        environment = ToolEnvironment(session.workspace_root, sandbox.run_process if sandbox else run_process)
+        tools = select_builtin_tools(config.enabled_builtin_tools)
+        skill_tool = build_skill_tool(config.skill_dir_path(paths))
+        if skill_tool is not None:
+            tools[skill_tool.schema["name"]] = skill_tool
+
+        approved_id = pending_call_item_id if approved else None
+        context = None
         while True:
             # 恢复时先处理上一批调用，即使本轮已经用完模型请求次数。
             if calls:
-                await _process_calls(store, session, tools, config.auto_approve_level, calls, approved, on_event)
-                approved = None
+                await _process_calls(
+                    store, session_id, environment, tools, config.auto_approve_level, calls, approved_id, on_event,
+                )
                 if calls:
                     item_id, call = calls[0]
                     store.pause_turn(session_id, PendingTurn(config, turn_start_id, steps, item_id))
-                    return _waiting(call)
+                    return _waiting(call, config)
 
             if steps >= config.max_steps:
                 result = TurnResult(SessionStatus.FAILED, f"已达到本轮步数上限（{config.max_steps} 步）")
@@ -160,30 +183,33 @@ async def _run_loop(
                     text = _message_text(item)
                     if text:
                         await on_event({"type": "assistant_message", "session_id": session_id, "text": text})
-    except asyncio.CancelledError:
+        store.finish_turn(session_id, result.status)
+        return result
+    except asyncio.CancelledError as exc:
+        if exc.__cause__ is not None:
+            logging.warning("取消任务时发生错误：%s", exc.__cause__)
         _skip_remaining(store, session_id, calls, "任务已取消")
         store.finish_turn(session_id, SessionStatus.CANCELLED)
         raise
     except Exception as exc:
         _skip_remaining(store, session_id, calls, "任务失败")
-        result = TurnResult(SessionStatus.FAILED, str(exc) or type(exc).__name__)
-
-    store.finish_turn(session_id, result.status)
-    return result
+        store.finish_turn(session_id, SessionStatus.FAILED)
+        return TurnResult(SessionStatus.FAILED, str(exc) or type(exc).__name__)
+    finally:
+        if sandbox is not None:
+            try:
+                await sandbox.close()
+            except RuntimeError as exc:
+                # 清理失败时保留任务结果和待批进度，提示用户检查残留容器。
+                logging.warning("沙箱清理失败：%s", exc)
 
 
 async def _process_calls(
-    store: SessionStore, session: Session, tools: dict[str, ToolSpec], auto_approve_level: str,
-    calls: deque[ToolCall], approved: bool | None, on_event: EventCallback | None,
+    store: SessionStore, session_id: str, environment: ToolEnvironment,
+    tools: dict[str, ToolSpec], auto_approve_level: str,
+    calls: deque[ToolCall], approved_id: int | None, on_event: EventCallback | None,
 ) -> None:
     """按顺序移除已处理的调用，遇到待批项时将它留在队首。"""
-    session_id = session.session_id
-    if approved is False:
-        _fail_current(store, session_id, calls, "用户已拒绝")
-        _skip_remaining(store, session_id, calls, "同批调用被拒绝")
-        return
-
-    approved_id = calls[0][0] if approved else None
     while calls:
         item_id, call = calls[0]
         name = call["name"]
@@ -201,7 +227,7 @@ async def _process_calls(
                 "name": name, "arguments": call["arguments"],
             })
         try:
-            output = await spec.execute(session.workspace_root, call_id, call["arguments"])
+            output = await spec.execute(environment, call_id, call["arguments"])
         except asyncio.CancelledError:
             _fail_current(store, session_id, calls, "工具执行被取消")
             raise

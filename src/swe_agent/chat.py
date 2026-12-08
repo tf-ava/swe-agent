@@ -63,9 +63,9 @@ async def run_chat(paths: AppPaths, session_id: str) -> None:
                 tasks = [reading, turn] if turn is not None else [reading]
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
 
-                # 同时收到输入和结果时，先更新任务状态。用户还在输入时保留原提示行。
-                if turn is not None and turn.done():
-                    result = turn.result()
+                # 会话可能已暂停或结束，任务还在清理容器。先展示结果，再处理新输入。
+                if turn is not None and (turn.done() or store.get_session(session_id).status != SessionStatus.RUNNING):
+                    result = await turn
                     turn = None
                     pending_id = _show_result(session.workspace_root, result)
                 if not reading.done():

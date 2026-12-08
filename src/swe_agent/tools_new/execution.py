@@ -2,10 +2,11 @@
 
 import json
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
+
+from .spec import ToolEnvironment
 
 
 def format_tool_output(call_id: str, result: dict[str, Any]) -> dict[str, str]:
@@ -19,7 +20,7 @@ def format_tool_output(call_id: str, result: dict[str, Any]) -> dict[str, str]:
 async def execute_tool(
     argument_model: type[BaseModel],
     handler: Callable[..., Awaitable[dict[str, Any]]],
-    workspace_root: Path,
+    environment: ToolEnvironment,
     call_id: str,
     arguments: str,
 ) -> dict[str, str]:
@@ -32,6 +33,6 @@ async def execute_tool(
             "details": exc.errors(include_input=False, include_context=False, include_url=False),
         }
     else:
-        result = await handler(workspace_root, **validated.model_dump())
+        result = await handler(environment, **validated.model_dump())
 
     return format_tool_output(call_id, result)

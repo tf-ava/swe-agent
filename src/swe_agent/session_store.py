@@ -422,6 +422,19 @@ class SessionStore:
             item = {"role": "user", "content": question}
             return self._insert_item(conn, session_id, item, None, _now())
 
+    def append_followup(self, session_id: str, text: str) -> bool:
+        """仅向运行中或等待审批的任务追加补充。任务已结束时返回 False。"""
+        if not text.strip():
+            raise ValueError("补充内容不能为空")
+        with self._connect(write=True) as conn:
+            status = self._get_row(conn, session_id)["status"]
+            if status not in (SessionStatus.RUNNING, SessionStatus.WAITING_APPROVAL):
+                return False
+            now = _now()
+            self._insert_item(conn, session_id, {"role": "user", "content": text}, None, now)
+            conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+            return True
+
     def pause_turn(self, session_id: str, pending: PendingTurn) -> None:
         """在执行待批调用前保存进度。"""
         with self._connect(write=True) as conn:
@@ -430,18 +443,49 @@ class SessionStore:
             self._get_call(conn, session_id, pending.pending_call_item_id)
             self._set_turn_status(conn, session_id, SessionStatus.WAITING_APPROVAL, pending)
 
+    def _get_pending_turn(self, conn: sqlite3.Connection, session_id: str) -> PendingTurn:
+        session = self._decode_session(self._get_row(conn, session_id))
+        if session.status != SessionStatus.WAITING_APPROVAL or session.pending_turn is None:
+            raise SessionStoreError("当前会话没有待批调用")
+        return session.pending_turn
+
     def resume_turn(self, session_id: str, call_id: str) -> PendingTurn:
         """核对用户指定的调用，恢复运行并将待批进度交给编排器。"""
         with self._connect(write=True) as conn:
-            session = self._decode_session(self._get_row(conn, session_id))
-            pending = session.pending_turn
-            if session.status != SessionStatus.WAITING_APPROVAL or pending is None:
-                raise SessionStoreError("当前会话没有待批调用")
+            pending = self._get_pending_turn(conn, session_id)
             call = self._get_call(conn, session_id, pending.pending_call_item_id)
             if call.item["call_id"] != call_id:
                 raise SessionStoreError("调用 ID 与当前待批调用不符")
             self._set_turn_status(conn, session_id, SessionStatus.RUNNING)
             return pending
+
+    def cancel_pending_turn(
+        self, session_id: str, pending_call_item_id: int, outputs: list[dict[str, str]],
+    ) -> None:
+        """确认待批调用没有变化，再一起保存跳过结果和取消状态。"""
+        with self._connect(write=True) as conn:
+            pending = self._get_pending_turn(conn, session_id)
+            if pending.pending_call_item_id != pending_call_item_id:
+                raise SessionStoreError("待批调用已变化，请重新查看")
+            now = _now()
+            for output in outputs:
+                self._insert_item(conn, session_id, output, None, now)
+            self._set_turn_status(conn, session_id, SessionStatus.CANCELLED)
+
+    def try_complete_turn(self, session_id: str, last_request_item_id: int) -> bool:
+        """在同一事务中检查补充并结束任务，避免两者之间插入新消息。"""
+        with self._connect(write=True) as conn:
+            if self._get_row(conn, session_id)["status"] != SessionStatus.RUNNING:
+                raise SessionStoreError("当前会话没有正在运行的任务")
+            followup = conn.execute(
+                """SELECT 1 FROM messages WHERE session_id = ? AND id > ?
+                AND json_extract(item_json, '$.role') = 'user' LIMIT 1""",
+                (session_id, last_request_item_id),
+            ).fetchone()
+            if followup is not None:
+                return False
+            self._set_turn_status(conn, session_id, SessionStatus.COMPLETED)
+            return True
 
     def finish_turn(self, session_id: str, status: SessionStatus) -> None:
         """结束正在运行的任务，也可以取消等待审批的任务。"""

@@ -14,7 +14,9 @@ from unittest.mock import patch
 from swe_agent.bootstrap import initialize_app
 from swe_agent.config import AppPaths, load_app_config
 from swe_agent.model_client import ModelReply
-from swe_agent.orchestrator import resume_turn, run_turn
+from swe_agent.orchestrator import (
+    append_followup, cancel_pending_turn, get_pending_approval, resume_turn, run_turn,
+)
 from swe_agent.session import SessionStatus
 from swe_agent.session_store import SessionStore, SessionStoreError
 
@@ -53,6 +55,7 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         first = await run_turn(self.paths, "demo", "问好", model="temporary", reasoning_effort="high")
         self.assertEqual(first.status, SessionStatus.COMPLETED)
         self.assertEqual(first.message, "你好")
+        self.assertFalse(append_followup(self.paths, "demo", "本轮已结束"))
         await run_turn(self.paths, "demo", "道别")
         first_request, second_request = self.model.await_args_list
         self.assertEqual(first_request.args[0].model, "temporary")
@@ -60,6 +63,21 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second_request.args[0], self.config)
         self.assertEqual(second_request.args[2][-2:], [message("你好"), {"role": "user", "content": "道别"}])
         self.assertEqual(self.store.get_session("demo").status, SessionStatus.COMPLETED)
+
+    async def test_followup_during_request_keeps_turn_running(self):
+        def respond(*args, **kwargs):
+            if self.model.await_count == 1:
+                append_followup(self.paths, "demo", "请用中文回答")
+                return reply(message("Hello"))
+            return reply(message("你好"))
+
+        self.model.side_effect = respond
+        result = await run_turn(self.paths, "demo", "问好")
+
+        self.assertEqual(result.status, SessionStatus.COMPLETED)
+        self.assertEqual(result.message, "你好")
+        self.assertEqual(self.model.await_count, 2)
+        self.assertIn({"role": "user", "content": "请用中文回答"}, self.model.await_args.args[2])
 
     async def test_read_files_in_order_and_send_results_back(self):
         (self.root / "a.txt").write_text("甲", encoding="utf-8")
@@ -143,8 +161,12 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
             reply(message("未修改文件")),
         ]
         await run_turn(self.paths, "demo", "写文件")
+        pending = self.store.get_session("demo").pending_turn
+        self.assertTrue(append_followup(self.paths, "demo", "说明哪些文件没有修改"))
+        self.assertEqual(self.store.get_session("demo").pending_turn, pending)
         result = await resume_turn(self.paths, "demo", "edit", approved=False)
         self.assertEqual(result.message, "未修改文件")
+        self.assertIn({"role": "user", "content": "说明哪些文件没有修改"}, self.model.await_args.args[2])
         self.assertFalse((self.root / "a.txt").exists())
         self.assertFalse((self.root / "b.txt").exists())
         outputs = self.model.await_args.args[2][-3:]
@@ -153,6 +175,34 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已拒绝", errors[0])
         self.assertTrue(all("已跳过" in error for error in errors[1:]))
         self.assertIsNone(self.store.get_session("demo").pending_turn)
+
+    async def test_cancel_pending_turn_skips_only_remaining_calls(self):
+        path = self.root / "note.txt"
+        path.write_text("原文", encoding="utf-8")
+        self.model.side_effect = [
+            reply(read("before", "note.txt"), call("edit", "write_file", path="note.txt", content="修改后"),
+                  read("after", "note.txt")),
+            reply(message("新任务完成")),
+        ]
+        waiting = await run_turn(self.paths, "demo", "修改文件")
+        self.assertEqual(get_pending_approval(self.store, self.store.get_session("demo")), waiting)
+
+        cancel_pending_turn(self.paths, "demo", "edit")
+
+        session = self.store.get_session("demo")
+        self.assertEqual(session.status, SessionStatus.CANCELLED)
+        self.assertIsNone(session.pending_turn)
+        self.assertIsNone(get_pending_approval(self.store, session))
+        self.model.assert_awaited_once()
+        self.assertEqual(path.read_text(encoding="utf-8"), "原文")
+        outputs = [r.item for r in self.store.load_items("demo") if r.item.get("type") == "function_call_output"]
+        self.assertEqual([item["call_id"] for item in outputs], ["before", "edit", "after"])
+        self.assertEqual(json.loads(outputs[0]["output"])["content"], "原文")
+        for item in outputs[1:]:
+            self.assertIn("已跳过", json.loads(item["output"])["error"])
+
+        result = await run_turn(self.paths, "demo", "新任务")
+        self.assertEqual(result.status, SessionStatus.COMPLETED)
 
     async def test_each_approval_only_applies_to_one_call(self):
         self.store.update_config("demo", {"max_steps": 2})

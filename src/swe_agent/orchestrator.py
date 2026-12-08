@@ -10,7 +10,7 @@ from swe_agent.config import AppPaths, ReasoningEffort, SessionConfig, build_tur
 from swe_agent.context import EventCallback, TurnContext
 from swe_agent.model_client import request_model
 from swe_agent.session import PendingTurn, Session, SessionStatus
-from swe_agent.session_store import SessionStore
+from swe_agent.session_store import SessionStore, SessionStoreError
 from swe_agent.tools_new.catalog import select_builtin_tools
 from swe_agent.tools_new.execution import format_tool_output
 from swe_agent.tools_new.spec import ToolSpec
@@ -32,6 +32,35 @@ def _waiting(call: dict[str, Any]) -> TurnResult:
     return TurnResult(SessionStatus.WAITING_APPROVAL, "等待审批", pending)
 
 
+def get_pending_approval(store: SessionStore, session: Session) -> TurnResult | None:
+    """根据会话中保存的审批进度，取出当前需要展示的调用。"""
+    if session.pending_turn is None:
+        return None
+    calls = store.load_remaining_calls(session.session_id, session.pending_turn.pending_call_item_id)
+    return _waiting(calls[0].item)
+
+
+def cancel_pending_turn(paths: AppPaths, session_id: str, call_id: str) -> None:
+    """取消等待审批的任务，跳过当前调用和同批剩余调用。"""
+    store = SessionStore(paths)
+    pending = store.get_session(session_id).pending_turn
+    if pending is None:
+        raise SessionStoreError("当前会话没有待批调用")
+    calls = store.load_remaining_calls(session_id, pending.pending_call_item_id)
+    if calls[0].item["call_id"] != call_id:
+        raise SessionStoreError("调用 ID 与当前待批调用不符")
+    outputs = [
+        format_tool_output(call.item["call_id"], {"success": False, "error": "任务已取消，已跳过调用"})
+        for call in calls
+    ]
+    store.cancel_pending_turn(session_id, pending.pending_call_item_id, outputs)
+
+
+def append_followup(paths: AppPaths, session_id: str, text: str) -> bool:
+    """向当前任务追加补充。返回 False 时，调用方可以开始新一轮。"""
+    return SessionStore(paths).append_followup(session_id, text)
+
+
 async def run_turn(
     paths: AppPaths,
     session_id: str,
@@ -44,9 +73,9 @@ async def run_turn(
     """开始新任务。会话正在等待审批时，只返回待批操作。"""
     store = SessionStore(paths)
     session = store.get_session(session_id)
-    if session.pending_turn is not None:
-        calls = store.load_remaining_calls(session_id, session.pending_turn.pending_call_item_id)
-        return _waiting(calls[0].item)
+    waiting = get_pending_approval(store, session)
+    if waiting is not None:
+        return waiting
 
     config = build_turn_config(session.config, model=model, reasoning_effort=reasoning_effort)
     turn_start_id = store.start_turn(session_id, question)
@@ -101,6 +130,7 @@ async def _run_loop(
             if context is None:
                 context = TurnContext(session, config, paths, tools, store, turn_start_id, on_event=on_event)
             items, schemas = await context.build_request()
+            last_request_item_id = context.last_item_id
             if on_event is not None:
                 await on_event({"type": "model_started", "session_id": session_id, "model": config.model})
             reply = await request_model(config, paths, items, tools=schemas)
@@ -119,11 +149,12 @@ async def _run_loop(
             messages = (item for item in reply.output if item["type"] == "message")
             if not calls:
                 answer = "\n".join(_message_text(item) for item in messages).strip()
-                if answer:
-                    result = TurnResult(SessionStatus.COMPLETED, answer)
-                else:
+                if not answer:
                     result = TurnResult(SessionStatus.FAILED, "模型没有返回回答或工具调用")
-                break
+                    break
+                if store.try_complete_turn(session_id, last_request_item_id):
+                    return TurnResult(SessionStatus.COMPLETED, answer)
+                continue
             if on_event is not None:
                 for item in messages:
                     text = _message_text(item)

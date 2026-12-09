@@ -19,7 +19,7 @@ from swe_agent.config import (
     resolve_app_paths,
 )
 from swe_agent.subagent import build_subagent_config
-from swe_agent.tools_new.catalog import BUILTIN_TOOLS
+from swe_agent.tools.catalog import BUILTIN_TOOLS
 
 
 TEMPLATE = Path(config_module.__file__).with_name("config.example.toml")

@@ -11,10 +11,10 @@ from swe_agent.bootstrap import initialize_app
 from swe_agent.config import AppPaths, apply_config_overrides, load_app_config
 from swe_agent.context import ContextLimitError, PROJECT_INSTRUCTION_LIMIT, TurnContext
 from swe_agent.model_client import ModelReply
-from swe_agent.prompt_new import SYSTEM_PROMPT
+from swe_agent.prompt import SYSTEM_PROMPT
 from swe_agent.session_store import SessionStore
-from swe_agent.tools_new.catalog import select_builtin_tools
-from swe_agent.tools_new.file_tools import READ_FILE
+from swe_agent.tools.catalog import select_builtin_tools
+from swe_agent.tools.file_tools import READ_FILE
 
 
 class ContextTests(unittest.IsolatedAsyncioTestCase):

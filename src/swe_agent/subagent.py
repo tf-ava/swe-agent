@@ -12,9 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from swe_agent.config import NonEmptyString, SessionConfig
 from swe_agent.session import SessionStatus
 from swe_agent.session_store import SessionStore
-from swe_agent.tools_new.catalog import BUILTIN_TOOLS
-from swe_agent.tools_new.execution import execute_tool
-from swe_agent.tools_new.spec import ToolEnvironment, ToolSpec, function_tool_schema
+from swe_agent.tools.catalog import BUILTIN_TOOLS
+from swe_agent.tools.execution import execute_tool
+from swe_agent.tools.spec import ToolEnvironment, ToolSpec, function_tool_schema
 
 if TYPE_CHECKING:
     from swe_agent.orchestrator import TurnResult

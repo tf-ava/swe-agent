@@ -12,7 +12,7 @@ from unittest.mock import patch
 from typer.testing import CliRunner
 
 from swe_agent.bootstrap import initialize_app
-from swe_agent.cli_new import app
+from swe_agent.cli import app
 from swe_agent.config import AppPaths, load_app_config
 from swe_agent.session_store import SessionStore
 
@@ -56,7 +56,7 @@ class SessionCommandTests(unittest.TestCase):
 
     def test_create_defaults_to_actual_current_directory(self):
         result = subprocess.run(
-            [sys.executable, "-m", "swe_agent.cli_new", "session", "create", "demo"],
+            [sys.executable, "-m", "swe_agent.cli", "session", "create", "demo"],
             cwd=self.workspace, env=dict(os.environ, SWE_AGENT_HOME=str(self.paths.data_dir)),
             capture_output=True, encoding="utf-8", errors="replace", timeout=30,
         )

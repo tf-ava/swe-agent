@@ -17,10 +17,10 @@ from swe_agent.session import PendingTurn, Session, SessionStatus
 from swe_agent.session_store import SessionStore, SessionStoreError
 from swe_agent.skills import build_skill_tool
 from swe_agent.subagent import DelegateTool
-from swe_agent.tools_new.catalog import select_builtin_tools
-from swe_agent.tools_new.execution import format_tool_output
-from swe_agent.tools_new.process import run_process
-from swe_agent.tools_new.spec import ToolEnvironment, ToolSpec
+from swe_agent.tools.catalog import select_builtin_tools
+from swe_agent.tools.execution import format_tool_output
+from swe_agent.tools.process import run_process
+from swe_agent.tools.spec import ToolEnvironment, ToolSpec
 
 
 _RISK = {"none": 0, "low": 1, "medium": 2, "high": 3}

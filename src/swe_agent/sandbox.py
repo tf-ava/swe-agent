@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 from subprocess import CompletedProcess
 from uuid import uuid4
 
-from swe_agent.tools_new.process import run_process as run_local
+from swe_agent.tools.process import run_process as run_local
 
 
 CONTAINER_WORKSPACE = PurePosixPath("/workspace")

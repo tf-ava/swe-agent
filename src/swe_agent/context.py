@@ -9,12 +9,12 @@ from typing import Any
 
 from swe_agent.config import AppPaths, SessionConfig
 from swe_agent.model_client import request_model
-from swe_agent.prompt_new import SUMMARY_PROMPT, SYSTEM_PROMPT
+from swe_agent.prompt import SUMMARY_PROMPT, SYSTEM_PROMPT
 from swe_agent.sandbox import CONTAINER_WORKSPACE
 from swe_agent.session import Session, StoredItem
 from swe_agent.session_store import TOOL_PREVIEW_CHARS, SessionStore
-from swe_agent.tools_new.paths import resolve_workspace_path
-from swe_agent.tools_new.spec import ToolSpec
+from swe_agent.tools.paths import resolve_workspace_path
+from swe_agent.tools.spec import ToolSpec
 
 
 PROJECT_INSTRUCTION_LIMIT = 16_000

@@ -1,0 +1,44 @@
+# 供 `swe-agent init` 创建 config.toml 时使用的初始配置模板。
+# 正常运行只读取用户的配置文件，读取失败时不会回退到此模板。
+# 请求模型前，请按实际提供商修改模型名称和服务地址。
+[session_defaults]
+model = "provider/model"
+# 省略时使用主模型自己的推理强度。
+# reasoning_effort = "medium"
+base_url = "https://example.com/v1"
+api_key_env = "SWE_AGENT_API_KEY"
+compress_model = "provider/model"
+context_token_limit = 120000
+keep_recent_messages = 12
+max_steps = 15
+# 每个 turn 最多创建的子 Agent 数量。设为 0 时关闭任务委派。
+max_subagents = 0
+# 自动执行的最高风险等级。none 表示每次都要审批，可选 low、medium、high。
+# 选 high 时，run_command 可以免审批执行。关闭沙箱时命令在宿主机运行。
+auto_approve_level = "low"
+# 指定本地 Linux 镜像后启用命令沙箱。整个工作目录挂载到 /workspace，
+# 只读时命令仍可读取其中的 .env 等文件。文件读写工具始终在宿主机运行。
+# sandbox_image = "swe-agent-sandbox:dev"
+sandbox_read_only = true
+sandbox_network = false
+# 省略时使用内置提示词，相对路径从本配置文件所在目录算起。
+# system_prompt_file = "prompts/system.md"
+# 省略时关闭技能。相对路径从本配置文件所在目录算起，每个技能放在一个子目录中。
+# skill_dir = "skills"
+load_project_instructions = true
+enabled_builtin_tools = [
+    "read_file", "write_file", "list_dir", "patch_check", "delete_file",
+    "inspect_project", "search_text", "git_status", "git_diff", "run_command",
+]
+
+# 本地 MCP 服务在宿主机启动。只配置可信的启动命令。
+# [mcp_servers.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/projects"]
+
+# 仅定义服务不会启用它。下面的设置会让新会话启用 filesystem。
+# 使用服务提供的原始工具名。省略 tools 时启用全部工具。
+# 默认逐次审批。auto_approve_level 为 none 时，免审批列表也不生效。
+# [session_defaults.mcp.filesystem]
+# tools = ["read_file", "list_directory", "write_file"]
+# auto_approve = ["read_file", "list_directory"]

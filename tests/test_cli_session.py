@@ -96,6 +96,7 @@ class SessionCommandTests(unittest.TestCase):
             "auto_approve_level": "medium",
             "reasoning_effort": "high", "system_prompt_file": "prompts/system.md",
             "skill_dir": "skills",
+            "mcp": {},
             "sandbox_image": "dev:local", "sandbox_read_only": False, "sandbox_network": True,
             "load_project_instructions": False, "enabled_builtin_tools": ("read_file", "list_dir"),
         })
@@ -116,6 +117,28 @@ class SessionCommandTests(unittest.TestCase):
         self.assertFalse(restored.sandbox_network)
         self.assertTrue(restored.load_project_instructions)
         self.assertEqual(restored.enabled_builtin_tools, ())
+
+    def test_config_changes_one_mcp_server_at_a_time(self):
+        self.create()
+        with self.paths.config_file.open("a", encoding="utf-8") as file:
+            file.write('\n[mcp_servers.files]\ncommand = "files"\n[mcp_servers.docs]\ncommand = "docs"\n')
+        result = self.invoke("config", "demo", "--mcp", "files", "--mcp-tools", "read,write",
+                             "--mcp-auto-approve", "read")
+        self.assertEqual(result.exit_code, 0, result.output)
+        result = self.invoke("config", "demo", "--mcp", "docs")
+        self.assertEqual(result.exit_code, 0, result.output)
+        settings = self.store.get_session("demo").config.mcp
+        self.assertEqual(settings["files"].auto_approve, ("read",))
+        self.assertIsNone(settings["docs"].tools)
+        self.assertEqual(settings["docs"].auto_approve, ())
+
+        result = self.invoke("config", "demo", "--mcp", "files", "--mcp-tools", "read",
+                             "--mcp-auto-approve", "write")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertEqual(self.store.get_session("demo").config.mcp, settings)
+        result = self.invoke("config", "demo", "--disable-mcp", "files")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.store.get_session("demo").config.mcp, {"docs": settings["docs"]})
 
     def test_partial_config_patch_keeps_unspecified_fields(self):
         original = self.create()

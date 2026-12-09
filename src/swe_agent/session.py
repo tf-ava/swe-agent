@@ -28,6 +28,8 @@ class PendingTurn:
     turn_start_id: int
     steps: int
     pending_call_item_id: int
+    mcp_servers_hash: str = ""
+    mcp_tools_hash: str = ""
 
 
 @dataclass(slots=True)

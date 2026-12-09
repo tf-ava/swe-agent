@@ -76,6 +76,8 @@ class ConfigTests(unittest.TestCase):
         self.assertIsNone(config.session_defaults.system_prompt_path(self.paths))
         self.assertIsNone(config.session_defaults.skill_dir_path(self.paths))
         self.assertIsNone(config.session_defaults.reasoning_effort)
+        self.assertEqual(config.mcp_servers, {})
+        self.assertEqual(config.session_defaults.mcp, {})
         self.assertTrue(config.session_defaults.load_project_instructions)
         self.assertCountEqual(config.session_defaults.enabled_builtin_tools, BUILTIN_TOOLS)
         self.assertFalse(self.paths.database_file.exists())
@@ -162,6 +164,29 @@ class ConfigTests(unittest.TestCase):
         path = self.root / "shared"
         absolute = apply_config_overrides(defaults, {"skill_dir": str(path)})
         self.assertEqual(absolute.skill_dir_path(self.paths), path)
+
+    def test_mcp_settings_survive_turn_snapshot_without_server_command(self):
+        self.write_config(TEMPLATE.read_text(encoding="utf-8") + """
+[mcp_servers.files]
+command = "python"
+args = ["server.py", "D:/my project"]
+
+[session_defaults.mcp.files]
+tools = ["read", "write"]
+auto_approve = ["read"]
+""")
+        app = load_app_config(self.paths)
+        self.assertEqual(app.mcp_server("files").args, ("server.py", "D:/my project"))
+        saved = build_turn_config(app.session_defaults).model_dump_json()
+        self.assertNotIn("server.py", saved)
+        restored = SessionConfig.model_validate_json(saved).mcp["files"]
+        self.assertEqual(restored.tools, ("read", "write"))
+        self.assertEqual(restored.auto_approve, ("read",))
+
+    def test_default_mcp_server_must_be_defined(self):
+        self.write_config(TEMPLATE.read_text(encoding="utf-8") + "\n[session_defaults.mcp.missing]\n")
+        with self.assertRaisesRegex(ConfigError, "missing"):
+            load_app_config(self.paths)
 
     def test_saved_configuration_validates_without_global_defaults(self):
         self.write_config()

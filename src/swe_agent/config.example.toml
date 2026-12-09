@@ -28,3 +28,15 @@ enabled_builtin_tools = [
     "read_file", "write_file", "list_dir", "patch_check", "delete_file",
     "inspect_project", "search_text", "git_status", "git_diff", "run_command",
 ]
+
+# 本地 MCP 服务在宿主机启动。只配置可信的启动命令。
+# [mcp_servers.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/projects"]
+
+# 仅定义服务不会启用它。下面的设置会让新会话启用 filesystem。
+# 使用服务提供的原始工具名。省略 tools 时启用全部工具。
+# 默认逐次审批。auto_approve_level 为 none 时，免审批列表也不生效。
+# [session_defaults.mcp.filesystem]
+# tools = ["read_file", "list_directory", "write_file"]
+# auto_approve = ["read_file", "list_directory"]

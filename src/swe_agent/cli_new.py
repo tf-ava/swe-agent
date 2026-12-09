@@ -188,6 +188,10 @@ def session_config(
         "--project-instructions/--no-project-instructions", help="是否读取工作目录中的 AGENTS.md。",
     )] = None,
     builtin_tools: Annotated[str | None, typer.Option(help="逗号分隔的内置工具名，none 清空列表。")] = None,
+    mcp: Annotated[str | None, typer.Option(help="启用或重新设置一个 MCP 服务，替换该服务的工具和审批设置。")] = None,
+    mcp_tools: Annotated[str | None, typer.Option(help="与 --mcp 同用，逗号分隔的原始工具名。省略时启用全部工具。")] = None,
+    mcp_auto_approve: Annotated[str | None, typer.Option(help="与 --mcp 同用，逗号分隔的免审批工具名。省略时全部需要审批。")] = None,
+    disable_mcp: Annotated[str | None, typer.Option(help="关闭指定的 MCP 服务。")] = None,
 ) -> None:
     """修改明确指定的配置项；全部校验通过后才保存。"""
     options = {
@@ -225,10 +229,24 @@ def session_config(
         overrides["reasoning_effort"] = None
     if builtin_tools is not None:
         overrides["enabled_builtin_tools"] = [] if builtin_tools == "none" else builtin_tools.split(",")
+    if mcp is not None and disable_mcp is not None:
+        raise typer.BadParameter("--mcp 与 --disable-mcp 只能选一个")
+    if mcp is None and (mcp_tools is not None or mcp_auto_approve is not None):
+        raise typer.BadParameter("--mcp-tools 和 --mcp-auto-approve 需要指定 --mcp")
+    if mcp is not None:
+        overrides["mcp"] = {mcp: {
+            "tools": mcp_tools.split(",") if mcp_tools is not None else None,
+            "auto_approve": mcp_auto_approve.split(",") if mcp_auto_approve is not None else [],
+        }}
+    if disable_mcp is not None:
+        overrides["mcp"] = {disable_mcp: None}
     if not overrides:
         raise typer.BadParameter("请至少指定一个配置项；查看配置请使用 session show。")
     try:
-        store = SessionStore(resolve_app_paths())
+        paths = resolve_app_paths()
+        if mcp is not None:
+            load_app_config(paths).mcp_server(mcp)
+        store = SessionStore(paths)
         store.update_config(session_id, overrides)
     except (SessionStoreError, OSError, ValueError) as exc:
         _exit_session_error(exc)

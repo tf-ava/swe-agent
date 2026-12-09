@@ -4,11 +4,13 @@ import asyncio
 import json
 import logging
 from collections import deque
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any
 
 from swe_agent.config import AppPaths, ReasoningEffort, SessionConfig, build_turn_config
 from swe_agent.context import EventCallback, TurnContext, command_environment
+from swe_agent.mcp_client import open_mcp_tools, pending_tools_hash
 from swe_agent.model_client import request_model
 from swe_agent.sandbox import DockerSandbox
 from swe_agent.session import PendingTurn, Session, SessionStatus
@@ -99,51 +101,68 @@ async def resume_turn(
     pending = store.resume_turn(session_id, call_id)
     return await _run_loop(
         paths, store, session, pending.config, pending.turn_start_id,
-        steps=pending.steps, pending_call_item_id=pending.pending_call_item_id, approved=approved,
-        on_event=on_event,
+        pending=pending, approved=approved, on_event=on_event,
     )
 
 
 async def _run_loop(
     paths: AppPaths, store: SessionStore, session: Session, config: SessionConfig, turn_start_id: int,
-    *, steps: int = 0, pending_call_item_id: int | None = None, approved: bool | None = None,
+    *, pending: PendingTurn | None = None, approved: bool | None = None,
     on_event: EventCallback | None = None,
 ) -> TurnResult:
     session_id = session.session_id
     # 结果写入历史后就移除对应调用。取消时只需处理还没有结果的调用。
     calls: deque[ToolCall] = deque()
-    sandbox = None
+    steps = pending.steps if pending else 0
+    resources = AsyncExitStack()
     try:
-        # 先恢复调用队列。即使发现技能失败，也能为每个未完成的调用记录结果。
-        if pending_call_item_id is not None:
-            remaining = store.load_remaining_calls(session_id, pending_call_item_id)
+        # 先恢复调用队列。即使准备工具失败，也能为每个未完成的调用记录结果。
+        if pending is not None:
+            remaining = store.load_remaining_calls(session_id, pending.pending_call_item_id)
             calls.extend((record.item_id, record.item) for record in remaining)
             if approved is False:
                 _fail_current(store, session_id, calls, "用户已拒绝")
                 _skip_remaining(store, session_id, calls, "同批调用被拒绝")
 
+        runner = run_process
         if config.sandbox_image is not None:
             sandbox = DockerSandbox(
                 session.workspace_root, config.sandbox_image,
                 read_only=config.sandbox_read_only, network=config.sandbox_network,
             )
-        environment = ToolEnvironment(session.workspace_root, sandbox.run_process if sandbox else run_process)
+            resources.push_async_callback(sandbox.close)
+            runner = sandbox.run_process
+        environment = ToolEnvironment(session.workspace_root, runner)
         tools = select_builtin_tools(config.enabled_builtin_tools)
         skill_tool = build_skill_tool(config.skill_dir_path(paths))
         if skill_tool is not None:
             tools[skill_tool.schema["name"]] = skill_tool
 
-        approved_id = pending_call_item_id if approved else None
+        mcp_tools, servers_hash = await resources.enter_async_context(open_mcp_tools(
+            paths, config.mcp, expected_servers_hash=pending.mcp_servers_hash if pending else None,
+        ))
+        tools.update(mcp_tools)
+        approved_id = None
+        if pending is not None and approved:
+            # 同批后续调用也可能使用 MCP，执行第一项之前一起核对。
+            current_hash = pending_tools_hash(mcp_tools, (call["name"] for _, call in calls))
+            if current_hash != pending.mcp_tools_hash:
+                raise ValueError("等待审批期间，尚未执行的 MCP 工具发生变化")
+            approved_id = pending.pending_call_item_id
         context = None
         while True:
             # 恢复时先处理上一批调用，即使本轮已经用完模型请求次数。
             if calls:
                 await _process_calls(
-                    store, session_id, environment, tools, config.auto_approve_level, calls, approved_id, on_event,
+                    store, session_id, environment, tools, config, calls, approved_id, on_event,
                 )
                 if calls:
                     item_id, call = calls[0]
-                    store.pause_turn(session_id, PendingTurn(config, turn_start_id, steps, item_id))
+                    tools_hash = pending_tools_hash(mcp_tools, (item["name"] for _, item in calls))
+                    store.pause_turn(session_id, PendingTurn(
+                        config, turn_start_id, steps, item_id,
+                        mcp_servers_hash=servers_hash, mcp_tools_hash=tools_hash,
+                    ))
                     return _waiting(call, config)
 
             if steps >= config.max_steps:
@@ -192,21 +211,29 @@ async def _run_loop(
         store.finish_turn(session_id, SessionStatus.CANCELLED)
         raise
     except Exception as exc:
-        _skip_remaining(store, session_id, calls, "任务失败")
+        reason = str(exc) or type(exc).__name__
+        _skip_remaining(store, session_id, calls, reason)
         store.finish_turn(session_id, SessionStatus.FAILED)
-        return TurnResult(SessionStatus.FAILED, str(exc) or type(exc).__name__)
+        return TurnResult(SessionStatus.FAILED, reason)
     finally:
-        if sandbox is not None:
-            try:
-                await sandbox.close()
-            except RuntimeError as exc:
-                # 清理失败时保留任务结果和待批进度，提示用户检查残留容器。
-                logging.warning("沙箱清理失败：%s", exc)
+        try:
+            await resources.aclose()
+        except Exception as exc:
+            # 清理失败时保留任务结果和待批进度。
+            logging.warning("关闭 MCP 服务或沙箱失败：%s", exc)
+
+
+def _requires_approval(spec: ToolSpec, config: SessionConfig) -> bool:
+    if config.auto_approve_level == "none":
+        return True
+    if spec.mcp_server is not None:
+        return spec.mcp_tool not in config.mcp[spec.mcp_server].auto_approve
+    return spec.risk_level is None or _RISK[spec.risk_level] > _RISK[config.auto_approve_level]
 
 
 async def _process_calls(
     store: SessionStore, session_id: str, environment: ToolEnvironment,
-    tools: dict[str, ToolSpec], auto_approve_level: str,
+    tools: dict[str, ToolSpec], config: SessionConfig,
     calls: deque[ToolCall], approved_id: int | None, on_event: EventCallback | None,
 ) -> None:
     """按顺序移除已处理的调用，遇到待批项时将它留在队首。"""
@@ -218,7 +245,7 @@ async def _process_calls(
         if spec is None:
             _fail_current(store, session_id, calls, f"本轮无法使用工具 {name}")
             continue
-        if item_id != approved_id and _RISK[spec.risk_level] > _RISK[auto_approve_level]:
+        if item_id != approved_id and _requires_approval(spec, config):
             return
 
         if on_event is not None:

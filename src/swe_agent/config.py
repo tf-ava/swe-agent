@@ -16,6 +16,7 @@ from pydantic import (
     StringConstraints,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 from swe_agent.tools_new.catalog import BUILTIN_TOOLS
@@ -64,6 +65,30 @@ PositiveInteger = Annotated[int, Field(gt=0)]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
+class MCPServer(BaseModel):
+    """本地 stdio 服务的启动方式。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    command: NonEmptyString
+    args: tuple[str, ...] = Field(default=(), strict=False)
+
+
+class MCPTools(BaseModel):
+    """会话启用的工具及免审批范围，均使用服务提供的原始工具名。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    tools: Annotated[tuple[NonEmptyString, ...], Field(strict=False)] | None = None
+    auto_approve: tuple[NonEmptyString, ...] = Field(default=(), strict=False)
+
+    @model_validator(mode="after")
+    def check_auto_approve(self) -> "MCPTools":
+        if self.tools is not None and not set(self.auto_approve).issubset(self.tools):
+            raise ValueError("免审批的 MCP 工具必须在启用列表中")
+        return self
+
+
 class SessionConfig(BaseModel):
     """会话和本轮快照共用的配置。"""
 
@@ -85,6 +110,7 @@ class SessionConfig(BaseModel):
     sandbox_network: bool = False
     load_project_instructions: bool
     enabled_builtin_tools: tuple[NonEmptyString, ...]
+    mcp: dict[NonEmptyString, MCPTools] = Field(default_factory=dict)
 
     @field_validator("enabled_builtin_tools", mode="before")
     @classmethod
@@ -136,6 +162,18 @@ class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     session_defaults: SessionConfig
+    mcp_servers: dict[NonEmptyString, MCPServer] = Field(default_factory=dict)
+
+    def mcp_server(self, name: str) -> MCPServer:
+        if name not in self.mcp_servers:
+            raise ConfigError(f"未在 config.toml 中定义 MCP 服务：{name}")
+        return self.mcp_servers[name]
+
+    @model_validator(mode="after")
+    def check_default_servers(self) -> "AppConfig":
+        for name in self.session_defaults.mcp:
+            self.mcp_server(name)
+        return self
 
 
 def load_app_config(paths: AppPaths) -> AppConfig:
@@ -173,8 +211,17 @@ def load_app_config(paths: AppPaths) -> AppConfig:
 def apply_config_overrides(
     config: SessionConfig, overrides: Mapping[str, object]
 ) -> SessionConfig:
-    """合并显式指定的设置，再校验整份配置。可选字段传 None 表示清除。"""
-    return SessionConfig.model_validate(config.model_dump() | dict(overrides))
+    """合并显式指定的设置。MCP 按服务更新，传 None 关闭该服务。"""
+    changes = dict(overrides)
+    if isinstance(changes.get("mcp"), dict):
+        servers = dict(config.mcp)
+        for name, settings in changes["mcp"].items():
+            if settings is None:
+                servers.pop(name, None)
+            else:
+                servers[name] = settings
+        changes["mcp"] = servers
+    return SessionConfig.model_validate(config.model_dump() | changes)
 
 
 def build_turn_config(

@@ -25,8 +25,10 @@ class ToolEnvironment:
 class ToolSpec:
     schema: dict[str, Any]
     execute: Callable[[ToolEnvironment, str, str], Awaitable[dict[str, str]]]
-    effect: Literal["read", "write", "command"]
-    risk_level: Literal["low", "medium", "high"]
+    effect: Literal["read", "write", "command"] | None
+    risk_level: Literal["low", "medium", "high"] | None
+    mcp_server: str | None = None
+    mcp_tool: str | None = None
 
 
 def function_tool_schema(

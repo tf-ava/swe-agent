@@ -11,6 +11,8 @@ compress_model = "provider/model"
 context_token_limit = 120000
 keep_recent_messages = 12
 max_steps = 15
+# 每个 turn 最多创建的子 Agent 数量。设为 0 时关闭任务委派。
+max_subagents = 0
 # 自动执行的最高风险等级。none 表示每次都要审批，可选 low、medium、high。
 # 选 high 时，run_command 可以免审批执行。关闭沙箱时命令在宿主机运行。
 auto_approve_level = "low"

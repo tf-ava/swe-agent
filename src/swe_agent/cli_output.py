@@ -22,9 +22,11 @@ def _brief(value: str) -> str:
     return line if len(line) <= 160 else line[:159] + "…"
 
 
-async def show_progress(event: dict[str, Any]) -> None:
+async def show_progress(main_session_id: str, event: dict[str, Any]) -> None:
     kind = event["type"]
-    if kind == "model_started":
+    if kind == "subagent_started":
+        line = _brief(event["task"])
+    elif kind == "model_started":
         line = f"正在请求模型：{event['model']}"
     elif kind == "summary_started":
         line = f"正在生成历史摘要：{event['model']}"
@@ -45,6 +47,8 @@ async def show_progress(event: dict[str, Any]) -> None:
             line = f"{event['call_id']} 执行失败：" + _brief(reason)
     else:
         return
+    if event["session_id"] != main_session_id:
+        line = textwrap.indent(line, f"[子 Agent {event['session_id'][:8]}] ")
     typer.echo(line, file=sys.stderr)
 
 

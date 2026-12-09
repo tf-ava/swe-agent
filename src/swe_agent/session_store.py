@@ -22,7 +22,7 @@ _PENDING_TURN = TypeAdapter(PendingTurn)
 TOOL_PREVIEW_CHARS = 2048
 _TABLE_COLUMNS = {
     "sessions": {
-        "id", "workspace_root", "config_json", "status", "created_at", "updated_at",
+        "id", "parent_session_id", "workspace_root", "config_json", "status", "created_at", "updated_at",
         "summary", "summary_start_id", "summary_end_id", "token_usage", "pending_turn",
     },
     "messages": {"id", "session_id", "response_id", "item_json", "full_output", "created_at"},
@@ -31,6 +31,7 @@ _SCHEMA = (
     """
     CREATE TABLE sessions (
         id TEXT PRIMARY KEY NOT NULL,
+        parent_session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
         workspace_root TEXT NOT NULL,
         config_json TEXT NOT NULL,
         status TEXT NOT NULL CHECK (
@@ -61,6 +62,7 @@ _SCHEMA = (
         created_at TEXT NOT NULL
     )
     """,
+    "CREATE INDEX idx_sessions_parent ON sessions(parent_session_id)",
     "CREATE INDEX idx_messages_session_id_id ON messages(session_id, id)",
 )
 
@@ -179,6 +181,7 @@ class SessionStore:
             pending = row["pending_turn"]
             return Session(
                 session_id=row["id"],
+                parent_session_id=row["parent_session_id"],
                 workspace_root=Path(row["workspace_root"]),
                 config=config,
                 status=SessionStatus(row["status"]),
@@ -194,7 +197,8 @@ class SessionStore:
             raise SessionStoreError(f"Invalid stored session: {row['id']}") from exc
 
     def create_session(
-        self, session_id: str, workspace_root: str | Path, config: SessionConfig
+        self, session_id: str, workspace_root: str | Path, config: SessionConfig,
+        *, parent_session_id: str | None = None,
     ) -> Session:
         """保存完整配置并创建空会话；不写入系统提示词或对话消息。"""
         if not isinstance(session_id, str) or not session_id.strip() or session_id != session_id.strip():
@@ -206,12 +210,14 @@ class SessionStore:
         with self._connect(write=True) as conn:
             if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
                 raise SessionAlreadyExistsError(f"Session already exists: {session_id}")
+            if parent_session_id is not None:
+                self._get_row(conn, parent_session_id)
             now = _now()
             conn.execute(
                 """INSERT INTO sessions (
-                    id, workspace_root, config_json, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (session_id, str(workspace), config.model_dump_json(), SessionStatus.IDLE, now, now),
+                    id, parent_session_id, workspace_root, config_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, parent_session_id, str(workspace), config.model_dump_json(), SessionStatus.IDLE, now, now),
             )
             return self._decode_session(self._get_row(conn, session_id))
 
@@ -221,15 +227,56 @@ class SessionStore:
             return self._decode_session(self._get_row(conn, session_id))
 
     def list_sessions(self, *, limit: int = 50, offset: int = 0) -> list[Session]:
-        """按最近更新时间倒序分页读取会话，时间相同时以 ID 排序。"""
+        """按最近更新时间倒序分页读取主会话，时间相同时以 ID 排序。"""
         self._check_integer(limit, minimum=1)
         self._check_integer(offset, minimum=0)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM sessions ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
+                "SELECT * FROM sessions WHERE parent_session_id IS NULL ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
             return [self._decode_session(row) for row in rows]
+
+    def list_child_sessions(self, session_id: str) -> list[dict[str, str]]:
+        """按创建顺序列出子会话的 ID 和状态。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id AS session_id, status FROM sessions WHERE parent_session_id = ? ORDER BY created_at, id",
+                (session_id,),
+            )
+            return [dict(row) for row in rows]
+
+    @staticmethod
+    def _deletion_targets(conn: sqlite3.Connection, session_id: str) -> dict[str, str]:
+        """按外键的级联范围检查运行状态，返回会话 ID 和创建时间。"""
+        rows = conn.execute(
+            """WITH RECURSIVE targets(id) AS (
+                SELECT id FROM sessions WHERE id = ?
+                UNION ALL
+                SELECT s.id FROM sessions s JOIN targets t ON s.parent_session_id = t.id
+            )
+            SELECT id, created_at, status FROM sessions JOIN targets USING (id)""",
+            (session_id,),
+        ).fetchall()
+        if not rows:
+            raise SessionNotFoundError(f"Session does not exist: {session_id}")
+        for row in rows:
+            if row["status"] == SessionStatus.RUNNING:
+                raise SessionStoreError(f"会话 {row['id']} 正在运行，无法删除。")
+        return {row["id"]: row["created_at"] for row in rows}
+
+    def deletion_targets(self, session_id: str) -> dict[str, str]:
+        """供调用方在删除前确认会话范围。"""
+        with self._connect() as conn:
+            return self._deletion_targets(conn, session_id)
+
+    def delete_session(self, session_id: str, *, confirmed: Mapping[str, str] | None = None) -> None:
+        """在同一事务中检查并删除会话，子会话和历史由外键一并删除。"""
+        with self._connect(write=True) as conn:
+            targets = self._deletion_targets(conn, session_id)
+            if confirmed is not None and targets != confirmed:
+                raise SessionStoreError("待删除的会话已变化，请重新确认。")
+            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
     def update_config(self, session_id: str, overrides: Mapping[str, object]) -> Session:
         """在同一事务中读取、校验并保存配置；无效覆盖不会产生部分修改。"""

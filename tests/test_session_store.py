@@ -77,6 +77,7 @@ class SessionStoreTests(unittest.TestCase):
     def test_unknown_session_operations_do_not_create_it(self):
         operations = (
             lambda: self.store.get_session("missing"),
+            lambda: self.store.delete_session("missing"),
             lambda: self.store.load_items("missing"),
             lambda: self.store.update_config("missing", {"max_steps": 2}),
             lambda: self.store.append_item("missing", {"role": "user", "content": "你好"}),
@@ -113,6 +114,50 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual([session.session_id for session in all_sessions], ["first", "second"])
         self.assertEqual(self.store.list_sessions(limit=1, offset=1), [all_sessions[1]])
         self.assertFalse(hasattr(all_sessions[0], "messages"))
+
+    def test_deleting_parent_removes_its_children_and_their_history(self):
+        self.create("other")
+        self.create("parent")
+        self.store.create_session("child", self.workspace, self.config, parent_session_id="parent")
+        for session_id in ("parent", "child", "other"):
+            self.store.append_item(session_id, {"role": "user", "content": "保留范围测试"})
+
+        self.store.delete_session("parent")
+        self.assertEqual(self.execute_sql("SELECT id FROM sessions"), [("other",)])
+        self.assertEqual(self.execute_sql("SELECT session_id FROM messages"), [("other",)])
+
+    def test_delete_checks_running_sessions_again_after_confirmation(self):
+        self.create()
+        self.store.create_session("child", self.workspace, self.config, parent_session_id="demo")
+        targets = self.store.deletion_targets("demo")
+        self.store.start_turn("child", "检查文件")
+        with self.assertRaisesRegex(SessionStoreError, "正在运行"):
+            self.store.delete_session("demo", confirmed=targets)
+        with self.assertRaisesRegex(SessionStoreError, "正在运行"):
+            self.store.delete_session("child")
+        self.assertEqual(len(self.store.load_items("child")), 1)
+        self.store.finish_turn("child", SessionStatus.COMPLETED)
+        self.store.delete_session("child")
+        self.assertEqual(self.store.list_child_sessions("demo"), [])
+        self.assertEqual(self.store.get_session("demo").session_id, "demo")
+
+    def test_delete_does_not_include_children_created_during_confirmation(self):
+        self.create()
+        targets = self.store.deletion_targets("demo")
+        self.store.create_session("child", self.workspace, self.config, parent_session_id="demo")
+        with self.assertRaisesRegex(SessionStoreError, "重新确认"):
+            self.store.delete_session("demo", confirmed=targets)
+        self.assertEqual(self.store.get_session("child").parent_session_id, "demo")
+
+    def test_delete_waiting_session_removes_pending_call_and_history(self):
+        self.create()
+        first = self.store.start_turn("demo", "修改文件")
+        call = {"type": "function_call", "name": "write_file", "arguments": "{}", "call_id": "c1"}
+        item_id = self.store.append_response("demo", [call])[0]
+        self.store.pause_turn("demo", PendingTurn(self.config, first, 1, item_id))
+        self.store.delete_session("demo")
+        self.assertEqual(self.store.list_sessions(), [])
+        self.assertEqual(self.execute_sql("SELECT id FROM messages"), [])
 
     def test_history_preserves_protocol_fields_and_session_isolation(self):
         self.create("a")

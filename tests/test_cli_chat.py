@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from typer.testing import CliRunner
 
 from swe_agent.bootstrap import initialize_app
-from swe_agent.cli_new import app
+from swe_agent.cli import app
 from swe_agent.config import AppPaths, load_app_config
 from swe_agent.model_client import ModelReply
 from swe_agent.session import SessionStatus

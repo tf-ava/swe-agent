@@ -15,12 +15,12 @@ from swe_agent.bootstrap import initialize_app
 from swe_agent.config import AppPaths, ConfigError, apply_config_overrides, build_turn_config, load_app_config
 from swe_agent.context import TurnContext
 from swe_agent.model_client import request_model
-from swe_agent.prompt_new import SYSTEM_PROMPT
+from swe_agent.prompt import SYSTEM_PROMPT
 from swe_agent.session_store import SessionStore
-from swe_agent.tools_new.catalog import select_builtin_tools
-from swe_agent.tools_new.file_tools import READ_FILE
-from swe_agent.tools_new.process import run_process
-from swe_agent.tools_new.spec import ToolEnvironment
+from swe_agent.tools.catalog import select_builtin_tools
+from swe_agent.tools.file_tools import READ_FILE
+from swe_agent.tools.process import run_process
+from swe_agent.tools.spec import ToolEnvironment
 
 
 def response(output, *, status="completed", **fields):

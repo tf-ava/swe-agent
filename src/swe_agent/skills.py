@@ -8,8 +8,8 @@ from typing import Any, TextIO
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from swe_agent.tools_new.execution import execute_tool
-from swe_agent.tools_new.spec import ToolEnvironment, ToolSpec, function_tool_schema
+from swe_agent.tools.execution import execute_tool
+from swe_agent.tools.spec import ToolEnvironment, ToolSpec, function_tool_schema
 
 
 @dataclass(frozen=True, slots=True)

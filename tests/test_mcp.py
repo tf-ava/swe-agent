@@ -15,8 +15,8 @@ from swe_agent.model_client import ModelReply
 from swe_agent.orchestrator import resume_turn, run_turn
 from swe_agent.session import SessionStatus
 from swe_agent.session_store import SessionStore
-from swe_agent.tools_new.process import run_process
-from swe_agent.tools_new.spec import ToolEnvironment
+from swe_agent.tools.process import run_process
+from swe_agent.tools.spec import ToolEnvironment
 
 
 SERVER = """

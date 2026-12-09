@@ -1,4 +1,4 @@
-"""通过新版工具目录验证 Responses API 格式和真实文件操作。"""
+"""测试内置工具的 Responses API 格式和文件操作。"""
 
 import json
 import tempfile
@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from swe_agent.tools_new.catalog import BUILTIN_TOOLS
-from swe_agent.tools_new.process import run_process
-from swe_agent.tools_new.spec import ToolEnvironment
+from swe_agent.tools.catalog import BUILTIN_TOOLS
+from swe_agent.tools.process import run_process
+from swe_agent.tools.spec import ToolEnvironment
 
 
 class FileToolTests(unittest.IsolatedAsyncioTestCase):
@@ -236,7 +236,7 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.workspace_root / self.path).read_text("utf-8"), self.content)
         self.assertEqual(list(self.workspace_root.iterdir()), [self.workspace_root / self.path])
 
-    def test_new_tools_publish_strict_schemas_and_effects(self):
+    def test_tools_publish_strict_schemas_and_effects(self):
         cases = {
             "list_dir": ({"path", "recursive"}, "read", "low"),
             "patch_check": ({"path", "content", "context_lines"}, "read", "low"),
@@ -324,7 +324,7 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         result = await self.execute_call(arguments, name="delete_file")
         self.assertEqual(result, {"success": False, "error": "file not found", "path": path.name})
 
-    async def test_new_tools_reject_protected_and_outside_paths(self):
+    async def test_tools_reject_protected_and_outside_paths(self):
         protected = self.workspace_root / ".env"
         protected.write_text("example\n", encoding="utf-8")
         outside = self.temp_root / "outside.txt"

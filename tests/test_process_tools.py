@@ -1,4 +1,4 @@
-"""用真实的 rg、Git 和本机进程验证新版工具。"""
+"""用真实的 rg、Git 和本机进程测试命令工具。"""
 
 import asyncio
 import json
@@ -12,9 +12,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from swe_agent.tools_new.catalog import BUILTIN_TOOLS
-from swe_agent.tools_new.process import run_process
-from swe_agent.tools_new.spec import ToolEnvironment
+from swe_agent.tools.catalog import BUILTIN_TOOLS
+from swe_agent.tools.process import run_process
+from swe_agent.tools.spec import ToolEnvironment
 
 
 class ProcessToolTests(unittest.IsolatedAsyncioTestCase):

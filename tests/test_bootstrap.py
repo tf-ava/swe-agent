@@ -13,7 +13,7 @@ from unittest.mock import patch
 from typer.testing import CliRunner
 
 from swe_agent.bootstrap import initialize_app
-from swe_agent.cli_new import app
+from swe_agent.cli import app
 from swe_agent.config import AppPaths, ConfigError, load_app_config
 from swe_agent.session_store import SessionStore, SessionStoreError
 
@@ -141,8 +141,8 @@ class BootstrapTests(unittest.TestCase):
                 self.assertIn("SWE_AGENT_HOME", result.output)
         self.assertFalse(self.paths.data_dir.exists())
 
-    def test_module_entry_does_not_load_project_env_or_old_runtime(self):
-        # 在新进程中从另一个目录启动，避免模块缓存掩盖旧入口的导入副作用。
+    def test_module_entry_ignores_project_env(self):
+        # 从另一个目录启动，确认初始化不会读取当前目录下的 .env。
         unwanted_home = self.root / "must-not-create"
         (self.root / ".env").write_text(
             f"SWE_AGENT_HOME={unwanted_home.as_posix()}\nCONTEXT_TOKEN_LIMIT=invalid\n",
@@ -152,7 +152,7 @@ class BootstrapTests(unittest.TestCase):
         environment["SWE_AGENT_HOME"] = str(self.paths.data_dir)
         environment["CONTEXT_TOKEN_LIMIT"] = "invalid"
         result = subprocess.run(
-            [sys.executable, "-m", "swe_agent.cli_new", "init"],
+            [sys.executable, "-m", "swe_agent.cli", "init"],
             cwd=self.root, env=environment, capture_output=True,
             encoding="utf-8", errors="replace", timeout=30,
         )

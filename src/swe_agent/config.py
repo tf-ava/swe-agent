@@ -19,7 +19,7 @@ from pydantic import (
     model_validator,
 )
 
-from swe_agent.tools_new.catalog import BUILTIN_TOOLS
+from swe_agent.tools.catalog import BUILTIN_TOOLS
 
 
 class ConfigError(ValueError):

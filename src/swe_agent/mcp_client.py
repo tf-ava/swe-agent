@@ -11,8 +11,8 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
 from swe_agent.config import AppPaths, MCPTools, load_app_config
-from swe_agent.tools_new.execution import format_tool_output
-from swe_agent.tools_new.spec import ToolEnvironment, ToolSpec
+from swe_agent.tools.execution import format_tool_output
+from swe_agent.tools.spec import ToolEnvironment, ToolSpec
 
 
 def _digest(value: dict) -> str:

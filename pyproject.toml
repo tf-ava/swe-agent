@@ -1,18 +1,21 @@
 [project]
 name = "swe-agent"
-version = "0.1.0"
-description = "一个用于代码问答、编辑、命令执行和 session 记忆的最小 SWE Agent CLI。"
+version = "0.2.0"
+description = "命令行编程助手，可以阅读和修改代码、执行命令，支持多轮对话、工具审批和任务委派。"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "dotenv>=0.9.9",
-    "litellm>=1.91.2",
+    "python-dotenv>=1.2.2",
+    "openai>=2.45.0,<3",
     "pydantic>=2.13.4",
     "typer>=0.26.8",
+    "prompt-toolkit>=3.0.53",
+    "pyyaml>=6.0",
+    "mcp>=1.30,<2",
 ]
 
 [project.scripts]
-swe-agent = "swe_agent.main:main"
+swe-agent = "swe_agent.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.10.11,<0.11.0"]

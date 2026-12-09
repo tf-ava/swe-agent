@@ -30,6 +30,7 @@ class PendingTurn:
     pending_call_item_id: int
     mcp_servers_hash: str = ""
     mcp_tools_hash: str = ""
+    subagents_created: int = 0
 
 
 @dataclass(slots=True)
@@ -37,6 +38,7 @@ class Session:
     """从数据库读取的会话快照；修改该对象不会自动写回数据库。"""
 
     session_id: str
+    parent_session_id: str | None
     workspace_root: Path
     config: SessionConfig
     status: SessionStatus

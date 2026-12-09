@@ -16,6 +16,7 @@ from swe_agent.sandbox import DockerSandbox
 from swe_agent.session import PendingTurn, Session, SessionStatus
 from swe_agent.session_store import SessionStore, SessionStoreError
 from swe_agent.skills import build_skill_tool
+from swe_agent.subagent import DelegateTool
 from swe_agent.tools_new.catalog import select_builtin_tools
 from swe_agent.tools_new.execution import format_tool_output
 from swe_agent.tools_new.process import run_process
@@ -138,6 +139,19 @@ async def _run_loop(
         if skill_tool is not None:
             tools[skill_tool.schema["name"]] = skill_tool
 
+        delegate = None
+        if config.max_subagents > 0 and config.auto_approve_level != "none" and session.parent_session_id is None:
+            async def run_child(child_id: str, task: str) -> TurnResult:
+                if on_event is not None:
+                    await on_event({"type": "subagent_started", "session_id": child_id, "task": task})
+                return await run_turn(paths, child_id, task, on_event=on_event)
+
+            delegate = DelegateTool(
+                store, session_id, config, run_child,
+                created=pending.subagents_created if pending else 0,
+            )
+            tools["delegate_task"] = delegate.spec()
+
         mcp_tools, servers_hash = await resources.enter_async_context(open_mcp_tools(
             paths, config.mcp, expected_servers_hash=pending.mcp_servers_hash if pending else None,
         ))
@@ -162,6 +176,7 @@ async def _run_loop(
                     store.pause_turn(session_id, PendingTurn(
                         config, turn_start_id, steps, item_id,
                         mcp_servers_hash=servers_hash, mcp_tools_hash=tools_hash,
+                        subagents_created=delegate.created if delegate else 0,
                     ))
                     return _waiting(call, config)
 

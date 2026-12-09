@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
@@ -53,6 +54,7 @@ async def run_chat(paths: AppPaths, session_id: str) -> None:
     pending_id = _show_result(session.workspace_root, waiting) if waiting else None
 
     prompt = PromptSession()
+    progress = partial(show_progress, session_id)
     reading = None
     turn = None
     with patch_stdout():
@@ -94,7 +96,7 @@ async def run_chat(paths: AppPaths, session_id: str) -> None:
                         print("当前没有待批调用。")
                         continue
                     turn = asyncio.create_task(resume_turn(
-                        paths, session_id, pending_id, approved=text == "/approve", on_event=show_progress,
+                        paths, session_id, pending_id, approved=text == "/approve", on_event=progress,
                     ))
                     pending_id = None
                 elif text.startswith("/"):
@@ -103,7 +105,7 @@ async def run_chat(paths: AppPaths, session_id: str) -> None:
                     print("已记录补充。")
                 else:
                     pending_id = None
-                    turn = asyncio.create_task(run_turn(paths, session_id, text, on_event=show_progress))
+                    turn = asyncio.create_task(run_turn(paths, session_id, text, on_event=progress))
         finally:
             if reading is not None:
                 await _cancel(reading)

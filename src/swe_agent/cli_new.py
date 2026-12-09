@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+from functools import partial
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -23,7 +24,7 @@ app = typer.Typer(
     help="SWE Agent 命令行工具（重构中）。",
     no_args_is_help=True,
 )
-session_app = typer.Typer(help="创建、配置和查询会话。", no_args_is_help=True)
+session_app = typer.Typer(help="创建、配置、查询和删除会话。", no_args_is_help=True)
 app.add_typer(session_app, name="session")
 
 
@@ -89,14 +90,15 @@ def ask(
 
     try:
         paths = resolve_app_paths()
+        progress = partial(show_progress, session_id)
         if question is not None:
             result = asyncio.run(run_turn(
-                paths, session_id, question, model=model, reasoning_effort=reasoning_effort, on_event=show_progress,
+                paths, session_id, question, model=model, reasoning_effort=reasoning_effort, on_event=progress,
             ))
         else:
             call_id = approve if approve is not None else reject
             result = asyncio.run(resume_turn(
-                paths, session_id, call_id, approved=approve is not None, on_event=show_progress,
+                paths, session_id, call_id, approved=approve is not None, on_event=progress,
             ))
         if result.pending_call is not None:
             workspace = SessionStore(paths).get_session(session_id).workspace_root
@@ -158,6 +160,25 @@ def session_create(
     typer.echo(f"工作目录：{session.workspace_root}")
 
 
+@session_app.command("delete")
+def session_delete(
+    session_id: Annotated[str, typer.Argument(help="要删除的会话 ID。")],
+) -> None:
+    """删除会话、子会话及全部对话历史。工作目录中的文件不受影响。"""
+    try:
+        store = SessionStore(resolve_app_paths())
+        targets = store.deletion_targets(session_id)
+        children = f"及其 {len(targets) - 1} 个子会话" if len(targets) > 1 else ""
+        typer.echo(f"将删除会话 {session_id}{children}，包括全部对话历史和待批进度。")
+        if not typer.confirm("此操作不可撤销。是否继续？", default=False):
+            typer.echo("已取消删除。")
+            return
+        store.delete_session(session_id, confirmed=targets)
+    except (SessionStoreError, OSError, ValueError) as exc:
+        _exit_session_error(exc)
+    typer.echo(f"已删除会话 {session_id}{children}。")
+
+
 @session_app.command("config")
 def session_config(
     session_id: Annotated[str, typer.Argument(help="已有会话的 ID。")],
@@ -168,6 +189,7 @@ def session_config(
     context_token_limit: Annotated[int | None, typer.Option(min=1, help="上下文压缩阈值。")] = None,
     keep_recent_messages: Annotated[int | None, typer.Option(min=1, help="压缩时保留的近期消息数。")] = None,
     max_steps: Annotated[int | None, typer.Option(min=1, help="单次运行最大步数。")] = None,
+    max_subagents: Annotated[int | None, typer.Option(min=0, help="每轮最多创建的子 Agent 数量，0 表示关闭。")] = None,
     auto_approve_level: Annotated[str | None, typer.Option(
         help="自动执行的最高风险等级（none、low、medium、high）。high 允许命令免审批执行。",
     )] = None,
@@ -202,6 +224,7 @@ def session_config(
         "context_token_limit": context_token_limit,
         "keep_recent_messages": keep_recent_messages,
         "max_steps": max_steps,
+        "max_subagents": max_subagents,
         "auto_approve_level": auto_approve_level,
         "system_prompt_file": system_prompt_file,
         "skill_dir": skill_dir,
@@ -258,13 +281,18 @@ def session_config(
 def session_show(
     session_id: Annotated[str, typer.Argument(help="已有会话的 ID。")],
 ) -> None:
-    """展示会话属性和持久化配置，不加载对话历史。"""
+    """展示会话属性、配置和子会话，不加载对话历史。"""
     try:
-        session = SessionStore(resolve_app_paths()).get_session(session_id)
+        store = SessionStore(resolve_app_paths())
+        session = store.get_session(session_id)
+        children = store.list_child_sessions(session_id)
     except (SessionStoreError, OSError, ValueError) as exc:
         _exit_session_error(exc)
     data = {
         "session_id": session.session_id,
+        "parent_session_id": session.parent_session_id,
+        "child_session_count": len(children),
+        "child_sessions": children,
         "workspace_root": str(session.workspace_root),
         "status": session.status.value,
         "created_at": session.created_at.astimezone().isoformat(),
@@ -320,7 +348,7 @@ def session_list(
     limit: Annotated[int, typer.Option(min=1, help="最多显示的会话数量。")] = 20,
     offset: Annotated[int, typer.Option(min=0, help="跳过排序后的前多少条记录。")] = 0,
 ) -> None:
-    """按最近更新时间倒序展示会话基本信息，不生成或读取对话总结。"""
+    """按最近更新时间倒序列出主会话。使用 session show 查看子会话。"""
     try:
         sessions = SessionStore(resolve_app_paths()).list_sessions(limit=limit, offset=offset)
     except (SessionStoreError, OSError, ValueError) as exc:

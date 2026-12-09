@@ -98,6 +98,104 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.model.await_args_list[1].args[2][-7:], history[:-1])
         self.assertEqual(self.store.get_session("demo").token_usage, 25)
 
+    async def test_delegate_runs_independent_children_and_returns_results_in_order(self):
+        self.store.update_config("demo", {"max_subagents": 2, "enabled_builtin_tools": ["read_file", "write_file"]})
+        (self.root / "a.txt").write_text("文件内容", encoding="utf-8")
+        second_started = asyncio.Event()
+        events = []
+
+        async def report(event):
+            events.append(event)
+
+        async def respond(config, paths, items, *, tools):
+            last = items[-1]
+            if last.get("content") == "分工":
+                return reply(call("d", "delegate_task", tasks=["读文件", "另一项"]))
+            if last.get("call_id") == "d":
+                return reply(message("已收到两个结果"))
+            if last.get("content") == "另一项":
+                second_started.set()
+                raise ValueError("模型请求失败")
+            if last.get("content") == "读文件":
+                await asyncio.wait_for(second_started.wait(), 5)
+                return reply(read("r", "a.txt"))
+            return reply(message(json.loads(last["output"])["content"]))
+
+        self.model.side_effect = respond
+        result = await run_turn(self.paths, "demo", "分工", model="temporary", on_event=report)
+        self.assertEqual(result.message, "已收到两个结果")
+        output = json.loads(self.model.await_args.args[2][-1]["output"])
+        first, second = output["results"]
+        self.assertEqual((first["status"], first["message"]), ("completed", "文件内容"))
+        self.assertEqual((second["status"], second["message"]), ("failed", "模型请求失败"))
+        child = self.store.get_session(first["session_id"])
+        self.assertEqual(child.parent_session_id, "demo")
+        self.assertEqual(child.config.model, "temporary")
+        self.assertEqual(self.store.load_items(child.session_id)[0].item["content"], "读文件")
+        self.assertEqual(self.store.load_items(second["session_id"])[0].item["content"], "另一项")
+        self.assertIn(child.session_id, {event["session_id"] for event in events})
+        for request in self.model.await_args_list[1:-1]:
+            self.assertEqual([tool["name"] for tool in request.kwargs["tools"]], ["read_file"])
+
+    async def test_delegate_limit_survives_approval_and_rejects_whole_batch(self):
+        self.store.update_config("demo", {"max_subagents": 2})
+        self.model.side_effect = [
+            reply(call("first", "delegate_task", tasks=["甲"]),
+                  call("edit", "write_file", path="note.txt", content="记录")),
+            reply(message("甲完成")),
+            reply(call("too_many", "delegate_task", tasks=["乙", "丙"])),
+            reply(call("last", "delegate_task", tasks=["丁"])),
+            reply(message("丁完成")),
+            reply(message("结束")),
+        ]
+        waiting = await run_turn(self.paths, "demo", "开始")
+        self.assertEqual(waiting.status, SessionStatus.WAITING_APPROVAL)
+        self.assertEqual(self.store.get_session("demo").pending_turn.subagents_created, 1)
+        result = await resume_turn(self.paths, "demo", "edit", approved=True)
+        self.assertEqual(result.message, "结束")
+        outputs = {
+            r.item["call_id"]: json.loads(r.item["output"]) for r in self.store.load_items("demo")
+            if r.item.get("type") == "function_call_output"
+        }
+        self.assertIn("还可创建 1 个", outputs["too_many"]["error"])
+        self.assertEqual(outputs["last"]["results"][0]["message"], "丁完成")
+        self.assertEqual(len(self.store.list_child_sessions("demo")), 2)
+
+    async def test_delegate_hidden_when_disabled_or_all_calls_need_approval_or_session_is_child(self):
+        self.model.return_value = reply(message("完成"))
+        await run_turn(self.paths, "demo", "默认关闭")
+        enabled = self.store.update_config("demo", {"max_subagents": 2})
+        self.store.create_session("child", self.root, enabled.config, parent_session_id="demo")
+        await run_turn(self.paths, "child", "子会话")
+        self.store.update_config("demo", {"auto_approve_level": "none"})
+        await run_turn(self.paths, "demo", "逐次审批")
+        for request in self.model.await_args_list:
+            self.assertNotIn("delegate_task", [tool["name"] for tool in request.kwargs["tools"]])
+
+    async def test_cancel_parent_waits_for_running_children(self):
+        self.store.update_config("demo", {"max_subagents": 2})
+        both_started = asyncio.Event()
+
+        async def respond(*args, **kwargs):
+            if self.model.await_count == 1:
+                return reply(call("d", "delegate_task", tasks=["甲", "乙"]))
+            if self.model.await_count == 3:
+                both_started.set()
+            await asyncio.Future()
+
+        self.model.side_effect = respond
+        task = asyncio.create_task(run_turn(self.paths, "demo", "分工"))
+        try:
+            await asyncio.wait_for(both_started.wait(), 5)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(self.store.get_session("demo").status, SessionStatus.CANCELLED)
+        children = self.store.list_child_sessions("demo")
+        self.assertEqual([child["status"] for child in children], ["cancelled", "cancelled"])
+        self.assertEqual(self.store.load_items("demo")[-1].item["call_id"], "d")
+
     async def test_skill_description_then_body_after_approval(self):
         path = self.paths.data_dir / "skills" / "review" / "SKILL.md"
         path.parent.mkdir(parents=True)

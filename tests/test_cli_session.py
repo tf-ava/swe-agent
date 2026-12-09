@@ -29,10 +29,10 @@ class SessionCommandTests(unittest.TestCase):
         self.store = SessionStore(self.paths)
         self.runner = CliRunner()
 
-    def invoke(self, *arguments, paths=None):
+    def invoke(self, *arguments, paths=None, input_text=None):
         target = self.paths if paths is None else paths
         return self.runner.invoke(
-            app, ["session", *arguments],
+            app, ["session", *arguments], input=input_text,
             env={"SWE_AGENT_HOME": str(target.data_dir)}, terminal_width=200,
         )
 
@@ -72,7 +72,22 @@ class SessionCommandTests(unittest.TestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.assertEqual(self.store.list_sessions(), [original])
 
-    def test_config_updates_all_supported_fields_without_touching_other_data(self):
+    def test_delete_requires_confirmation_and_preserves_workspace(self):
+        parent = self.create()
+        self.store.create_session("child", self.workspace, parent.config, parent_session_id="demo")
+        note = self.workspace / "note.txt"
+        note.write_text("保留", encoding="utf-8")
+
+        cancelled = self.invoke("delete", "demo", input_text="\n")
+        self.assertIn("1 个子会话", cancelled.output)
+        self.assertIn("已取消删除", cancelled.output)
+        self.assertEqual(self.store.get_session("child").parent_session_id, "demo")
+
+        deleted = self.invoke("delete", "demo", input_text="y\n")
+        self.assertEqual(deleted.exit_code, 0, deleted.output)
+        self.assertEqual(self.store.list_sessions(), [])
+        self.assertEqual(note.read_text(encoding="utf-8"), "保留")
+
         original = self.create()
         self.store.append_item("demo", {"role": "user", "content": "保留消息"})
         history = self.store.load_items("demo")
@@ -81,7 +96,7 @@ class SessionCommandTests(unittest.TestCase):
             "config", "demo", "--model", "provider/other", "--base-url", "https://new.example/v1",
             "--api-key-env", "CUSTOM_API_KEY", "--compress-model", "provider/summary",
             "--context-token-limit", "10000", "--keep-recent-messages", "6", "--max-steps", "3",
-            "--auto-approve-level", "medium",
+            "--max-subagents", "3", "--auto-approve-level", "medium",
             "--reasoning-effort", "high", "--system-prompt-file", "prompts/system.md",
             "--skill-dir", "skills",
             "--sandbox-image", "dev:local", "--sandbox-writable", "--sandbox-network",
@@ -93,7 +108,7 @@ class SessionCommandTests(unittest.TestCase):
             "model": "provider/other", "base_url": "https://new.example/v1",
             "api_key_env": "CUSTOM_API_KEY", "compress_model": "provider/summary",
             "context_token_limit": 10000, "keep_recent_messages": 6, "max_steps": 3,
-            "auto_approve_level": "medium",
+            "max_subagents": 3, "auto_approve_level": "medium",
             "reasoning_effort": "high", "system_prompt_file": "prompts/system.md",
             "skill_dir": "skills",
             "mcp": {},
@@ -192,6 +207,21 @@ class SessionCommandTests(unittest.TestCase):
         self.assertEqual(data["token_usage"], 0)
         self.assertNotIn("history-not-for-show", result.output)
         self.assertNotIn("not-for-display", result.output)
+
+    def test_list_shows_parents_and_show_identifies_related_sessions(self):
+        parent = self.create()
+        self.store.create_session("child", self.workspace, parent.config, parent_session_id="demo")
+        self.store.start_turn("child", "阅读项目")
+
+        listing = self.invoke("list", "--limit", "1")
+        self.assertIn("demo", listing.output)
+        self.assertNotIn("child", listing.output)
+        data = json.loads(self.invoke("show", "demo").output)
+        self.assertIsNone(data["parent_session_id"])
+        self.assertEqual(data["child_session_count"], 1)
+        self.assertEqual(data["child_sessions"], [{"session_id": "child", "status": "running"}])
+        self.assertEqual(json.loads(self.invoke("show", "child").output)["parent_session_id"], "demo")
+        self.assertIn("阅读项目", self.invoke("history", "child").output)
 
     def test_history_shows_messages_calls_and_results_without_encrypted_reasoning(self):
         self.create()

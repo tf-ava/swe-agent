@@ -18,6 +18,7 @@ from swe_agent.config import (
     load_app_config,
     resolve_app_paths,
 )
+from swe_agent.subagent import build_subagent_config
 from swe_agent.tools_new.catalog import BUILTIN_TOOLS
 
 
@@ -72,6 +73,7 @@ class ConfigTests(unittest.TestCase):
             config = load_app_config(self.paths)
         self.assertEqual(config.session_defaults.model, "provider/model")
         self.assertEqual(config.session_defaults.max_steps, 15)
+        self.assertEqual(config.session_defaults.max_subagents, 0)
         self.assertEqual(config.session_defaults.auto_approve_level, "low")
         self.assertIsNone(config.session_defaults.system_prompt_path(self.paths))
         self.assertIsNone(config.session_defaults.skill_dir_path(self.paths))
@@ -116,6 +118,7 @@ class ConfigTests(unittest.TestCase):
             {"context_token_limit": -1},
             {"keep_recent_messages": 0},
             {"max_steps": None},
+            {"max_subagents": -1},
             {"auto_approve_level": "all"},
             {"unknown_option": 1},
             {"reasoning_effort": "quick"},
@@ -146,6 +149,20 @@ class ConfigTests(unittest.TestCase):
             build_turn_config(original, enabled_builtin_tools=[])
         with self.assertRaises(ValidationError):
             turn.max_steps = 20
+
+    def test_subagent_inherits_turn_settings_and_only_enabled_read_tools(self):
+        self.write_config()
+        config = apply_config_overrides(load_app_config(self.paths).session_defaults, {
+            "max_subagents": 3, "skill_dir": "skills", "sandbox_image": "dev:local",
+            "enabled_builtin_tools": ["read_file", "write_file", "run_command", "search_text"],
+            "mcp": {"files": {}},
+        })
+        parent = build_turn_config(config, model="provider/other", reasoning_effort="high")
+        child = build_subagent_config(parent)
+        self.assertEqual(child.model_dump(), parent.model_dump() | {
+            "enabled_builtin_tools": ("read_file", "search_text"), "mcp": {}, "max_subagents": 0,
+        })
+        self.assertIn("files", parent.mcp)
 
     def test_prompt_paths_use_config_directory(self):
         self.write_config()

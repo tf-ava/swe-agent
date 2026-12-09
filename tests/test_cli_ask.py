@@ -66,6 +66,24 @@ class AskCommandTests(unittest.TestCase):
         self.assertEqual(self.model.await_args.args[0].reasoning_effort, "high")
         self.assertEqual(self.store.get_session("demo").config, self.config)
 
+    def test_subagent_progress_identifies_the_task_and_its_tool_calls(self):
+        self.store.update_config("demo", {"max_subagents": 1})
+        (self.root / "note.txt").write_text("内容", encoding="utf-8")
+        self.model.side_effect = [
+            reply(call("d", "delegate_task", tasks=["检查笔记"])),
+            reply(message("开始检查"), call("r", "read_file", path="note.txt", start_line=None, end_line=None)),
+            reply(message("检查完成")),
+            reply(message("汇总结果")),
+        ]
+        result = self.invoke("--session", "demo", "委派任务")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.stdout, "汇总结果\n")
+        child = self.store.list_child_sessions("demo")[0]
+        prefix = f"[子 Agent {child['session_id'][:8]}] "
+        self.assertIn("正在执行 delegate_task（d）", result.stderr.splitlines())
+        for text in ("检查笔记", "正在请求模型", "开始检查", "正在执行 read_file", "r 执行成功"):
+            self.assertIn(prefix + text, result.stderr)
+
     def test_approve_then_reject_and_redisplay_pending_call(self):
         content = "第一行\n" + "内容" * 1200 + "\n最后一行"
         self.model.side_effect = [
